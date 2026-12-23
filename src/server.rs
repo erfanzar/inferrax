@@ -273,6 +273,7 @@ enum TemplateKind {
 struct ChatTokenizer {
     tokenizer: Tokenizer,
     kind: TemplateKind,
+    order_qwen4_tools: bool,
     eos_ids: Vec<u32>,
     im_start: Option<u32>,
     im_end: Option<u32>,
@@ -344,6 +345,7 @@ impl ChatTokenizer {
         Ok(Self {
             tokenizer,
             kind,
+            order_qwen4_tools: kind == TemplateKind::Qwen4 && model_type.starts_with("qwen4"),
             eos_ids,
             im_start,
             im_end,
@@ -2973,14 +2975,46 @@ fn parse_anthropic_tools(val: Option<&Value>) -> Vec<ToolSpec> {
     tools
 }
 
+// Qwen4's compatibility template omits tool result IDs. Reorder each text
+// run before dropping the IDs, only if every result has an explicit match.
+fn order_qwen4_results(messages: &mut [&Value]) {
+    let mut positions = HashMap::new();
+    for run in messages.chunk_by_mut(|a, b| a["role"] == "tool" && b["role"] == "tool") {
+        let first = run[0];
+        if first["role"] == "assistant" {
+            positions.clear();
+            if let Some(calls) = first["tool_calls"].as_array() {
+                for (i, call) in calls.iter().enumerate() {
+                    if let Some(id) = call["id"].as_str() {
+                        positions.entry(id).or_insert(i);
+                    }
+                }
+            }
+        } else if run.len() > 1 {
+            let position = |msg: &&Value| {
+                msg["tool_call_id"].as_str().and_then(|id| positions.get(id).copied())
+            };
+            let text_only = |msg: &&Value| match &msg["content"] {
+                Value::Null | Value::String(_) => true,
+                Value::Array(parts) => parts.iter().all(|p| p.is_string() || p["type"] == "text"),
+                _ => false,
+            };
+            if run.iter().all(|m| text_only(m) && position(m).is_some()) {
+                run.sort_by_key(position);
+            }
+        }
+    }
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 fn parse_openai_messages(body: &Value) -> Result<Vec<ChatMessage>, String> {
-    parse_openai_messages_with_images(body, false).map(|(m, _)| m)
+    parse_openai_messages_with_images(body, false, false).map(|(m, _)| m)
 }
 
 fn parse_openai_messages_with_images(
     body: &Value,
     allow_images: bool,
+    order_qwen4_tools: bool,
 ) -> Result<(Vec<ChatMessage>, Vec<Vec<u8>>), String> {
     let arr = body
         .get("messages")
@@ -2989,9 +3023,13 @@ fn parse_openai_messages_with_images(
     if arr.is_empty() {
         return Err("'messages' must not be empty".into());
     }
+    let mut items: Vec<_> = arr.iter().collect();
+    if order_qwen4_tools {
+        order_qwen4_results(&mut items);
+    }
     let mut out = Vec::with_capacity(arr.len());
     let mut raw_images = Vec::new();
-    for item in arr {
+    for item in items {
         let role = item
             .get("role")
             .and_then(Value::as_str)
@@ -3434,7 +3472,11 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
         }
     };
     let allow_images = state.vision_config.is_some();
-    let (messages, raw_images) = match parse_openai_messages_with_images(&val, allow_images) {
+    let (messages, raw_images) = match parse_openai_messages_with_images(
+        &val,
+        allow_images,
+        state.tokenizer.order_qwen4_tools,
+    ) {
         Ok(m) => m,
         Err(e) => {
             openai_error(stream, 400, "Bad Request", "invalid_request_error", &e);
@@ -5006,6 +5048,36 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_resolves_parallel_text_results_before_rendering() {
+        let mut body = json!({"messages": [
+            {"role": "assistant", "tool_calls": [
+                {"id": "z", "function": {"name": "first"}},
+                {"id": "a", "function": {"name": "second"}}
+            ]},
+            {"role": "tool", "tool_call_id": "a", "content": "B"},
+            {"role": "tool", "tool_call_id": "z", "content": "A"},
+            {"role": "tool", "tool_call_id": "a", "content": "C"}
+        ]});
+        let results = |b: &Value, qwen4| {
+            let (messages, images) = parse_openai_messages_with_images(b, true, qwen4).unwrap();
+            let texts = messages.into_iter().skip(1).map(|m| m.content).collect::<Vec<_>>();
+            (texts, images)
+        };
+        assert_eq!(results(&body, false).0, ["B", "A", "C"]);
+        assert_eq!(results(&body, true).0, ["A", "B", "C"]);
+        body["messages"][3]["tool_call_id"] = json!("unknown");
+        assert_eq!(results(&body, true).0, ["B", "A", "C"]);
+        body["messages"][3]["tool_call_id"] = json!("a");
+        body["messages"][3]["content"] = json!([
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,SGVsbG8="}}
+        ]);
+        let (texts, images) = results(&body, true);
+        assert_eq!(texts, ["B", "A", "\u{E000}IMG_0\u{E001}"]);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0], b"Hello");
+    }
+
+    #[test]
     fn multimodal_image_extraction_and_vision_card() {
         let card = build_model_card_with_vision("qwen4", 0, 32768, true, "high", true);
         assert_eq!(card["vision"], json!(true));
@@ -5023,7 +5095,7 @@ mod tests {
                 ]
             }]
         });
-        let (msgs, imgs) = parse_openai_messages_with_images(&oai, true).unwrap();
+        let (msgs, imgs) = parse_openai_messages_with_images(&oai, true, false).unwrap();
         assert_eq!(imgs.len(), 1);
         assert_eq!(imgs[0], b"Hello");
         assert!(msgs[0].content.contains("\u{E000}IMG_0\u{E001}"));
@@ -5050,6 +5122,6 @@ mod tests {
                 "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]
             }]
         });
-        assert!(parse_openai_messages_with_images(&remote, true).unwrap_err().contains("remote http(s)"));
+        assert!(parse_openai_messages_with_images(&remote, true, false).unwrap_err().contains("remote http(s)"));
     }
 }
