@@ -81,6 +81,8 @@ struct LruNode {
     next: u32,
     segment: u8,
     delivered: bool,
+    /// Never choose this entry as an eviction victim while set.
+    pinned: bool,
 }
 
 struct Entry {
@@ -132,6 +134,12 @@ pub(crate) struct ExpertCache {
     free_slices: HashMap<usize, Vec<(usize, usize)>>,
     free_return: FreeSlabSlices,
     has_unslabbed: bool,
+    /// Slab kept out of the general pool for small auxiliary planes (MTP
+    /// experts), so a full main cache can never starve them into host memory.
+    reserved_slab: Option<usize>,
+    reserved_cursor: usize,
+    /// Bytes covered by entries that may not be evicted right now.
+    pinned_bytes: usize,
 }
 
 impl ExpertCache {
@@ -141,9 +149,14 @@ impl ExpertCache {
         let (sender, receiver) = mpsc::sync_channel::<Job>(chan_cap);
         let shared = Arc::new(Shared::default());
         let files = Arc::new(files);
+        if std::env::var_os("EMLX_EXPERT_NOCACHE").is_some() {
+            for file in files.iter() { set_nocache(file); }
+        }
         let receiver = Arc::new(Mutex::new(receiver));
         let n_workers = if budget >= (256 << 20) && file_count > 0 {
-            thread::available_parallelism().map(|n| n.get()).unwrap_or(8).clamp(4, 10)
+            std::env::var("EMLX_EXPERT_IO_THREADS").ok().and_then(|s| s.parse().ok())
+                .filter(|n| (1..=32).contains(n))
+                .unwrap_or_else(|| thread::available_parallelism().map(|n| n.get()).unwrap_or(8).clamp(4, 10))
         } else if budget > 0 && file_count > 0 {
             4
         } else {
@@ -187,7 +200,7 @@ impl ExpertCache {
             counters: ExpertStats::default(), resume_at_hit: 0,
             slab_bytes, slabs: Vec::new(), slab_handles: Vec::new(), slab_cursor: 0,
             free_slices: HashMap::new(), free_return: Arc::new(Mutex::new(Vec::new())),
-            has_unslabbed: false,
+            has_unslabbed: false, reserved_slab: None, reserved_cursor: 0, pinned_bytes: 0,
         })
     }
 
@@ -205,18 +218,63 @@ impl ExpertCache {
                 self.slabs[slab_id].clone(), slab_id, offset, bytes, self.free_return.clone(),
             ));
         }
+        // A full pool may only hold free slices of other sizes. Split the
+        // smallest larger one so a request of a different plane size (e.g. the
+        // MTP experts beside the main model's) can still get Metal storage.
+        let donor = self
+            .free_slices
+            .iter()
+            .filter(|(len, slices)| {
+                **len > bytes
+                    && slices.last().is_some_and(|(slab_id, _)| Some(*slab_id) != self.reserved_slab)
+            })
+            .min_by_key(|(len, _)| **len)
+            .and_then(|(&len, slices)| slices.last().map(|&(slab_id, offset)| (len, slab_id, offset)));
+        if let Some((len, slab_id, offset)) = donor {
+            if let Some(slices) = self.free_slices.get_mut(&len) { slices.pop(); }
+            self.free_slices.entry(len - bytes).or_default().push((slab_id, offset + bytes));
+            return Some(ExpertBuffer::from_slab(
+                self.slabs[slab_id].clone(), slab_id, offset, bytes, self.free_return.clone(),
+            ));
+        }
         if let Some(slab) = self.slabs.last() {
-            if self.slab_cursor.checked_add(bytes).is_some_and(|end| end <= slab.bytes) {
+            let last = self.slabs.len() - 1;
+            if Some(last) != self.reserved_slab
+                && self.slab_cursor.checked_add(bytes).is_some_and(|end| end <= slab.bytes)
+            {
                 let offset = self.slab_cursor;
                 self.slab_cursor += bytes;
-                let slab_id = self.slabs.len() - 1;
                 return Some(ExpertBuffer::from_slab(
-                    slab.clone(), slab_id, offset, bytes, self.free_return.clone(),
+                    slab.clone(), last, offset, bytes, self.free_return.clone(),
                 ));
             }
         }
-        if self.slabs.len().saturating_mul(self.slab_bytes) >= self.budget.saturating_add(2 * self.slab_bytes) {
-            return None;
+        let pool = (self.slabs.len() - usize::from(self.reserved_slab.is_some()))
+            .saturating_mul(self.slab_bytes);
+        let cap = self.budget.saturating_add(2 * self.slab_bytes);
+        if pool >= cap {
+            if bytes > (8 << 20) {
+                return None;
+            }
+            // Small auxiliary planes (e.g. MTP experts beside the main model's)
+            // use a slab reserved outside the general pool: the GPU kernels
+            // cannot read the host fallback, and retries alone cannot free it.
+            if self.reserved_slab.is_none() {
+                let slab = gpu.alloc_slab(self.slab_bytes)?;
+                self.slab_handles.push(slab.handle_ptr());
+                self.reserved_slab = Some(self.slabs.len());
+                self.reserved_cursor = 0;
+                self.slabs.push(slab);
+            }
+            let id = self.reserved_slab.unwrap();
+            if self.reserved_cursor + bytes > self.slabs[id].bytes {
+                return None;
+            }
+            let offset = self.reserved_cursor;
+            self.reserved_cursor += bytes;
+            return Some(ExpertBuffer::from_slab(
+                self.slabs[id].clone(), id, offset, bytes, self.free_return.clone(),
+            ));
         }
         let slab = gpu.alloc_slab(self.slab_bytes)?;
         let slab_id = self.slabs.len();
@@ -274,6 +332,22 @@ impl ExpertCache {
         self.ready_addrs.get(key).map(|b| &**b)
     }
 
+    /// Drop a resident entry whose payload fell back to host memory so a later
+    /// prefetch can retry the GPU slab allocation. Metal-resident entries and
+    /// payloads still held by callers are left alone.
+    pub(crate) fn discard_host(&mut self, key: &str, expert: usize) -> bool {
+        let Some(slot) = self.lookup(key, expert) else { return false };
+        let host = matches!(
+            self.entries[slot].as_ref().map(|entry| &entry.state),
+            Some(State::Ready(data)) if data.packed().is_none()
+        );
+        if !host {
+            return false;
+        }
+        self.remove(slot);
+        true
+    }
+
     pub(crate) fn ready_slots(&self, key: &str) -> Option<&[u32; MAX_RESIDENT_EXPERTS]> {
         self.ready_slots.get(key).map(|b| &**b)
     }
@@ -316,7 +390,7 @@ impl ExpertCache {
         };
         let mut storage = None;
         while self.reserved > self.budget - bytes {
-            let victim = if self.queues[0].head != LRU_NONE { self.queues[0].head } else { self.queues[1].head } as usize;
+            let Some(victim) = self.evictable_head(0).or_else(|| self.evictable_head(1)) else { break; };
             let result = self.resolve(victim);
             let old = self.remove(victim);
             if direct.is_some() && storage.is_none() {
@@ -342,13 +416,13 @@ impl ExpertCache {
         let (result, receiver) = mpsc::channel();
         let slot = self.free.pop().unwrap_or_else(|| {
             self.entries.push(None);
-            self.lru.push(LruNode { bytes: 0, prev: LRU_NONE, next: LRU_NONE, segment: 0, delivered: false });
+            self.lru.push(LruNode { bytes: 0, prev: LRU_NONE, next: LRU_NONE, segment: 0, delivered: false, pinned: false });
             self.entries.len() - 1
         });
         self.entries[slot] = Some(Entry {
             key: key.to_owned(), expert, bytes, state: State::Pending(receiver),
         });
-        self.lru[slot] = LruNode { bytes, prev: LRU_NONE, next: LRU_NONE, segment: 0, delivered: false };
+        self.lru[slot] = LruNode { bytes, prev: LRU_NONE, next: LRU_NONE, segment: 0, delivered: false, pinned: false };
         self.index.entry(key.to_owned()).or_default().insert(expert, slot);
         self.reserved += bytes;
         self.append(slot);
@@ -621,6 +695,36 @@ impl ExpertCache {
         })
     }
 
+    /// First unpinned node of `segment`, so auxiliary planes pinned by the
+    /// caller are never chosen as eviction victims.
+    fn evictable_head(&self, segment: usize) -> Option<usize> {
+        let mut cur = self.queues[segment].head;
+        while cur != LRU_NONE {
+            if !self.lru[cur as usize].pinned { return Some(cur as usize); }
+            cur = self.lru[cur as usize].next;
+        }
+        None
+    }
+
+    /// Pin a resident expert plane against eviction until `unpin_all`.
+    /// Pins are scoped to one bulk load; callers must release them before
+    /// returning, or the cache can no longer reclaim space.
+    pub(crate) fn pin(&mut self, key: &str, expert: usize) {
+        if let Some(slot) = self.lookup(key, expert) {
+            if !self.lru[slot].pinned {
+                self.lru[slot].pinned = true;
+                self.pinned_bytes += self.lru[slot].bytes;
+            }
+        }
+    }
+
+    pub(crate) fn unpin_all(&mut self) {
+        for node in &mut self.lru {
+            node.pinned = false;
+        }
+        self.pinned_bytes = 0;
+    }
+
     fn lookup(&self, key: &str, expert: usize) -> Option<usize> {
         self.index.get(key)?.get(&expert).copied()
     }
@@ -686,6 +790,9 @@ impl ExpertCache {
 
     // Pending entries must be resolved first, except when sending the job failed.
     fn remove(&mut self, slot: usize) -> Option<Payload> {
+        if self.lru[slot].pinned {
+            self.pinned_bytes -= self.lru[slot].bytes;
+        }
         self.unlink(slot);
         let entry = self.entries[slot].take().unwrap();
         self.reserved -= entry.bytes;
@@ -715,6 +822,23 @@ impl ExpertCache {
     }
 }
 
+/// Ask the unified buffer cache not to retain this file's reads. The expert
+/// stream touches tens of GiB once per pass; cached pages would compete with
+/// the GPU slab pool for unified memory on a machine that cannot hold both.
+#[cfg(target_os = "macos")]
+fn set_nocache(file: &File) {
+    const F_NOCACHE: std::ffi::c_int = 48;
+    unsafe extern "C" {
+        fn fcntl(fd: std::ffi::c_int, cmd: std::ffi::c_int, ...) -> std::ffi::c_int;
+    }
+    let fd = std::os::fd::AsRawFd::as_raw_fd(file);
+    // Best effort: a failure only leaves caching on.
+    unsafe { fcntl(fd, F_NOCACHE, 1) };
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_nocache(_file: &File) {}
+
 fn read_job(files: &[File], job: &mut Job, shared: &Shared) -> Loaded {
     if shared.stopping.load(Ordering::Relaxed) {
         return Err("expert reader shutting down".into());
@@ -732,15 +856,27 @@ fn read_job(files: &[File], job: &mut Job, shared: &Shared) -> Loaded {
         Payload::Metal(buffer) => buffer.bytes_mut(),
     };
     let mut cursor = 0;
-    for (file, range) in &job.ranges {
+    let mut i = 0;
+    while i < job.ranges.len() {
         if shared.stopping.load(Ordering::Relaxed) {
             return Err("expert reader shutting down".into());
         }
-        let len = range.end - range.start;
-        files[*file].read_exact_at(&mut data[cursor..cursor + len], range.start as u64)
-            .map_err(|error| format!("read file {file} at {} ({len} bytes): {error}", range.start))?;
+        let (file, range) = &job.ranges[i];
+        let start = range.start;
+        let mut end = range.end;
+        // Adjacent ranges of one shard are a single read: fewer syscalls and
+        // larger transfers for the same bytes, in the same payload order.
+        while let Some((next_file, next)) = job.ranges.get(i + 1) {
+            if next_file != file || next.start != end { break; }
+            end = next.end;
+            i += 1;
+        }
+        let len = end - start;
+        files[*file].read_exact_at(&mut data[cursor..cursor + len], start as u64)
+            .map_err(|error| format!("read file {file} at {start} ({len} bytes): {error}"))?;
         shared.bytes_read.fetch_add(len, Ordering::Relaxed);
         cursor += len;
+        i += 1;
     }
     if job.lane_bytes != 0 {
         if let Payload::Metal(buffer) = &mut payload { buffer.pack_lanes(job.lane_bytes); }
@@ -1092,5 +1228,45 @@ mod tests {
             assert_eq!(seen.len() + cache.free.len(), cache.entries.len());
             assert_eq!(seen.len(), cache.index.values().map(HashMap::len).sum::<usize>());
         }
+    }
+
+    #[test]
+    fn pinned_entries_survive_eviction_and_release_their_accounting() {
+        let mut cache = ExpertCache::new(vec![input(b"abcdefgh")], 2).unwrap();
+        fetch(&mut cache, 0);
+        fetch(&mut cache, 1);
+        cache.pin("p", 1);
+        assert_eq!(cache.pinned_bytes, 1);
+        // Only the unpinned entry may be reclaimed to make room.
+        fetch(&mut cache, 2);
+        assert!(cache.get("p", 1).unwrap().is_some());
+        assert!(cache.get("p", 0).unwrap().is_none());
+        cache.unpin_all();
+        fetch(&mut cache, 3);
+        assert!(cache.get("p", 2).unwrap().is_none());
+        assert!(cache.get("p", 1).unwrap().is_some());
+        cache.pin("p", 1);
+        assert_eq!(cache.pinned_bytes, 1);
+        assert!(cache.discard_host("p", 1));
+        assert_eq!(cache.pinned_bytes, 0);
+    }
+
+    #[test]
+    fn unpin_all_makes_every_entry_evictable_again() {
+        let mut cache = ExpertCache::new(vec![input(b"abcd")], 2).unwrap();
+        fetch(&mut cache, 0);
+        fetch(&mut cache, 1);
+        cache.pin("p", 0);
+        cache.pin("p", 1);
+        assert_eq!(cache.pinned_bytes, 2);
+        // Over budget with no victim: the load still proceeds (callers retry),
+        // but the pins are what keep the old entries alive.
+        fetch(&mut cache, 2);
+        assert!(cache.get("p", 0).unwrap().is_some());
+        assert!(cache.get("p", 1).unwrap().is_some());
+        cache.unpin_all();
+        assert_eq!(cache.pinned_bytes, 0);
+        fetch(&mut cache, 3);
+        assert!(cache.get("p", 0).unwrap().is_none());
     }
 }

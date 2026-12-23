@@ -58,6 +58,9 @@ pub struct Checkpoint {
     shards: Vec<Mmap>,
     sources: Vec<File>,
     experts: Option<RefCell<ExpertCache>>,
+    /// Draft-layer (MTP) experts get their own cache so draft residency never
+    /// depends on, or displaces, the main model's expert working set.
+    mtp_experts: Option<RefCell<ExpertCache>>,
     shared_budget: usize,
     shared_used: Cell<usize>,
     shared_id: u64,
@@ -146,6 +149,29 @@ impl Prepared<'_> {
             }
         }
         m
+    }
+}
+
+/// Carve the MTP draft cache out of the configured expert budget. `total` is
+/// the draft layer's full expert working set; an explicit override (MiB) wins
+/// for experiments, otherwise use an eighth of the budget, at least 128 MiB,
+/// never more than the draft can use or half of the whole cache.
+fn split_expert_budget_for(bytes: usize, total: usize, override_mib: Option<usize>) -> (usize, usize) {
+    let mtp = match override_mib {
+        Some(mib) => mib.saturating_mul(1 << 20),
+        None => (bytes / 8).max(128 << 20),
+    }
+    .min(total)
+    .min(bytes / 2);
+    (bytes - mtp, mtp)
+}
+
+/// Releases the pins taken by a bulk expert load, including on early return.
+struct UnpinOnDrop<'a>(&'a RefCell<ExpertCache>);
+
+impl Drop for UnpinOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.borrow_mut().unpin_all();
     }
 }
 
@@ -240,7 +266,7 @@ impl Checkpoint {
         Ok(Self { config, eos, entries, entry_index, entry_names, aux_buffers: RefCell::new(HashMap::new()),
             qwen4_template: RefCell::new(None),
             mmap_metal: RefCell::new(HashMap::new()),
-            shards, sources, experts: None, prism, gpu: OnceCell::new(),
+            shards, sources, experts: None, mtp_experts: None, prism, gpu: OnceCell::new(),
             shared_budget: 0, shared_used: Cell::new(0),
             shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed), shared_generation: 0,
             kv_fp16: false, target_quant: None, quant_lm_head: false, act_quant: ActQuantMode::Auto })
@@ -359,6 +385,12 @@ impl Checkpoint {
         self.experts.as_ref().map(RefCell::borrow).filter(|cache| cache.stable())
     }
 
+    /// Dedicated draft-layer cache. Unlike the main cache this is not filtered
+    /// by `stable()`: its address tables stay valid during eviction churn.
+    pub(crate) fn mtp_expert_cache(&self) -> Option<std::cell::Ref<'_, ExpertCache>> {
+        self.mtp_experts.as_ref().map(RefCell::borrow)
+    }
+
     /// Return the expert cache budget whenever slab-backed residency is active,
     /// independent of decode's eviction-churn backoff (`stable()`), because
     /// layer-major batched prefill explicitly schedules experts in cache-bounded
@@ -402,16 +434,43 @@ impl Checkpoint {
         Ok(())
     }
 
+    /// Total Metal bytes of every MTP draft expert plane, when the draft layer
+    /// uses an MXFP4 2-plane MoE.
+    fn mtp_expert_total_bytes(&self) -> Option<usize> {
+        let base = "language_model.mtp.layers.0.mlp.switch_mlp";
+        let w1 = format!("{base}.w1");
+        let w2 = format!("{base}.w2");
+        let plane = self.mxfp4_plane_bytes(&w1).ok()??;
+        if plane != self.mxfp4_plane_bytes(&w2).ok()?? { return None; }
+        let count = *self.shape(&format!("{w1}.weight")).ok()?.first()?;
+        count.checked_mul(2)?.checked_mul(plane as usize)
+    }
+
+    /// Split the expert budget between the main cache and the MTP draft cache.
+    /// The draft is a single small MoE layer; an eighth of the budget (capped at
+    /// its full working set) keeps it resident without taking memory from the
+    /// main model beyond what was already configured. `EMLX_MTP_CACHE_MIB`
+    /// overrides the split for experiments.
+    fn split_expert_budget(&self, bytes: usize) -> (usize, usize) {
+        if !self.has_mistral5_mtp() { return (bytes, 0); }
+        let Some(total) = self.mtp_expert_total_bytes() else { return (bytes, 0) };
+        let override_mib = std::env::var("EMLX_MTP_CACHE_MIB").ok().and_then(|s| s.parse::<usize>().ok());
+        split_expert_budget_for(bytes, total, override_mib)
+    }
+
     /// Limit packed expert bytes, including scheduled reads. Zero restores mmap-only
     /// access. Retain the original file identities rather than reopening shard paths.
+    /// With an MTP draft layer, part of the budget backs a separate draft cache.
     pub fn set_expert_cache_bytes(&mut self, bytes: usize) -> Result<(), String> {
         *self.qwen4_template.borrow_mut() = None;
-        self.experts = if bytes == 0 {
-            None
-        } else {
-            let files = self.sources.iter().map(File::try_clone).collect::<Result<_, _>>()
-                .map_err(|e| format!("duplicating shard for expert reader: {e}"))?;
-            Some(RefCell::new(ExpertCache::new(files, bytes)?))
+        let (main, mtp) = if bytes == 0 { (0, 0) } else { self.split_expert_budget(bytes) };
+        let files = |sources: &[File]| sources.iter().map(File::try_clone).collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("duplicating shard for expert reader: {e}"));
+        self.experts = if main == 0 { None } else {
+            Some(RefCell::new(ExpertCache::new(files(&self.sources)?, main)?))
+        };
+        self.mtp_experts = if mtp == 0 { None } else {
+            Some(RefCell::new(ExpertCache::new(files(&self.sources)?, mtp)?))
         };
         Ok(())
     }
@@ -1150,6 +1209,9 @@ impl Checkpoint {
         if !cache.borrow().slab_enabled() {
             return Err("expert cache slabs unavailable".into());
         }
+        // Pins protect one bulk load only; release them however this returns.
+        let _unpin = UnpinOnDrop(cache);
+        cache.borrow_mut().unpin_all();
         // Pass 1: promote already-resident planes of this layer to the protected LRU tail
         // BEFORE scheduling missing planes so evictions from probationary head never evict
         // experts needed by this exact layer/group.
@@ -1187,7 +1249,13 @@ impl Checkpoint {
                     scheduled += 1;
                 }
                 let (j, id) = missing[resolve_idx];
-                let _ = cache.borrow_mut().get(&switch_names[j], id)?;
+                let mut rw = cache.borrow_mut();
+                let _ = rw.get(&switch_names[j], id)?;
+                // A first-use entry sits in probation, where the next plane's
+                // load can evict it before the caller reads the table. Promote
+                // and pin it as soon as it is resident.
+                rw.promote_hot(&switch_names[j], id);
+                rw.pin(&switch_names[j], id);
             }
         }
         // Promote this layer's hottest experts into the protected SLRU segment so
@@ -1226,6 +1294,11 @@ impl Checkpoint {
     /// Touch LRU entries for a completed 2-plane (w1/w2) MoE layer.
     pub(crate) fn touch_experts_2(&self, names: &[String; 2], ids: &[u32]) -> Result<(), String> {
         let mut cache = self.experts.as_ref().ok_or("missing expert cache")?.borrow_mut();
+        cache.touch_selected_2(names, ids)
+    }
+
+    pub(crate) fn touch_experts_2_mtp(&self, names: &[String; 2], ids: &[u32]) -> Result<(), String> {
+        let mut cache = self.mtp_experts.as_ref().ok_or("missing MTP expert cache")?.borrow_mut();
         cache.touch_selected_2(names, ids)
     }
 
@@ -1297,6 +1370,10 @@ impl Checkpoint {
         let Some(cache) = &self.experts else {
             return Ok(false);
         };
+        // The group is loaded atomically: pin its planes so the next read in
+        // the same pass cannot evict an earlier one. Released on return.
+        let _unpin = UnpinOnDrop(cache);
+        cache.borrow_mut().unpin_all();
         {
             let ro = cache.borrow();
             if !ro.slab_enabled() {
@@ -1340,7 +1417,10 @@ impl Checkpoint {
                 }
                 let (j, id) = missing[resolve_idx];
                 let mut rw = cache.borrow_mut();
-                let _ = if scan_mode { rw.get_scan(&switch_names[j], id)? } else { rw.get(&switch_names[j], id)? };
+                let got = if scan_mode { rw.get_scan(&switch_names[j], id) } else { rw.get(&switch_names[j], id) };
+                if got.is_ok() { rw.pin(&switch_names[j], id); }
+                if let Err(e) = got {
+                }
             }
         }
         let rw = cache.borrow();
@@ -1394,8 +1474,10 @@ impl Checkpoint {
         Ok(u32::try_from(w_per + s_per).ok())
     }
 
-    pub(crate) fn prefetch_mxfp4_expert(&self, base: &str, index: usize) -> Result<(), String> {
-        let Some(cache) = &self.experts else { return Ok(()) };
+    fn prefetch_mxfp4_expert_in(
+        &self, cache: Option<&RefCell<ExpertCache>>, base: &str, index: usize,
+    ) -> Result<(), String> {
+        let Some(cache) = cache else { return Ok(()) };
         if cache.borrow().contains(base, index) { return Ok(()); }
         let w = self.entry(&format!("{base}.weight"))?;
         let s = self.entry(&format!("{base}.scales"))?;
@@ -1412,13 +1494,26 @@ impl Checkpoint {
         cache.borrow_mut().schedule(base, index, ranges, Some((self.gpu()?, false)))
     }
 
-    pub(crate) fn ensure_mxfp4_experts_resident_2(
+    pub(crate) fn ensure_mxfp4_experts_resident_2_mtp(
         &self,
         switch_names: &[String; 2],
         unique_ids: &[u32],
         expected_bytes: u32,
     ) -> Result<bool, String> {
-        let Some(cache) = &self.experts else { return Ok(false) };
+        self.ensure_mxfp4_experts_resident_2_in(self.mtp_experts.as_ref(), switch_names, unique_ids, expected_bytes)
+    }
+
+    fn ensure_mxfp4_experts_resident_2_in(
+        &self,
+        cache: Option<&RefCell<ExpertCache>>,
+        switch_names: &[String; 2],
+        unique_ids: &[u32],
+        expected_bytes: u32,
+    ) -> Result<bool, String> {
+        let Some(cache) = cache else { return Ok(false) };
+        // Pins protect one bulk load only; release them however this returns.
+        let _unpin = UnpinOnDrop(cache);
+        cache.borrow_mut().unpin_all();
         {
             let ro = cache.borrow();
             if !ro.slab_enabled() { return Ok(false); }
@@ -1451,24 +1546,37 @@ impl Checkpoint {
             for resolve_idx in 0..missing.len() {
                 while scheduled < missing.len() && scheduled < resolve_idx + PIPE {
                     let (j, id) = missing[scheduled];
-                    self.prefetch_mxfp4_expert(&switch_names[j], id)?;
+                    self.prefetch_mxfp4_expert_in(Some(cache), &switch_names[j], id)?;
                     scheduled += 1;
                 }
                 let (j, id) = missing[resolve_idx];
-                let _ = cache.borrow_mut().get(&switch_names[j], id)?;
+                let mut rw = cache.borrow_mut();
+                let _ = rw.get(&switch_names[j], id)?;
+                // A first-use entry sits in probation, where the next plane's
+                // load can evict it before the caller reads the table. Promote
+                // and pin it as soon as it is resident.
+                rw.promote_hot(&switch_names[j], id);
+                rw.pin(&switch_names[j], id);
             }
         }
-        let rw = cache.borrow();
-        let (Some(t0), Some(t1)) = (rw.ready_addrs(&switch_names[0]), rw.ready_addrs(&switch_names[1])) else {
-            return Ok(false);
-        };
-        for &id_u32 in unique_ids {
-            let id = id_u32 as usize;
-            let (a0, l0) = t0[id];
-            let (a1, l1) = t1[id];
-            if a0 == 0 || a1 == 0 || l0 != expected_bytes || l1 != expected_bytes {
+        let bad = {
+            let rw = cache.borrow();
+            let (Some(t0), Some(t1)) = (rw.ready_addrs(&switch_names[0]), rw.ready_addrs(&switch_names[1])) else {
                 return Ok(false);
-            }
+            };
+            unique_ids.iter().map(|&id| id as usize).find(|&id| {
+                let (a0, l0) = t0[id];
+                let (a1, l1) = t1[id];
+                a0 == 0 || a1 == 0 || l0 != expected_bytes || l1 != expected_bytes
+            })
+        };
+        if let Some(id) = bad {
+            // A host fallback counts as loaded but never publishes GPU addresses;
+            // discard it so the caller's retry can allocate Metal slabs again.
+            let mut rw = cache.borrow_mut();
+            rw.discard_host(&switch_names[0], id);
+            rw.discard_host(&switch_names[1], id);
+            return Ok(false);
         }
         Ok(true)
     }
@@ -1554,4 +1662,33 @@ impl Checkpoint {
 fn row_bytes(bytes: &[u8], rows: usize, row: usize) -> &[u8] {
     let stride = bytes.len() / rows;
     &bytes[row * stride..(row + 1) * stride]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_expert_budget_for;
+
+    #[test]
+    fn mtp_cache_gets_its_working_set_out_of_the_existing_budget() {
+        let total = 512 * 2 * 1_671_168;
+        let bytes = 19usize << 30;
+        let (main, mtp) = split_expert_budget_for(bytes, total, None);
+        assert_eq!(mtp, total, "a large budget holds the whole draft layer");
+        assert_eq!(main + mtp, bytes);
+    }
+
+    #[test]
+    fn mtp_cache_split_shrinks_with_the_budget_and_honors_override() {
+        let total = 512 * 2 * 1_671_168;
+        let (main, mtp) = split_expert_budget_for(2usize << 30, total, None);
+        assert_eq!(mtp, 256 << 20);
+        assert_eq!(main + mtp, 2usize << 30);
+        let (main, mtp) = split_expert_budget_for(19usize << 30, total, Some(300));
+        assert_eq!(mtp, 300 << 20);
+        assert_eq!(main + mtp, 19usize << 30);
+        // Never more than half the cache, even with an oversized override.
+        let (main, mtp) = split_expert_budget_for(1usize << 30, total, Some(4096));
+        assert_eq!(mtp, 1usize << 29);
+        assert_eq!(main, 1usize << 29);
+    }
 }

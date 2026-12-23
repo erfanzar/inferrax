@@ -2249,7 +2249,7 @@ impl GpuMistral5 {
 
         loop {
             let slabs = {
-                let Some(cache) = c.expert_cache() else {
+                let Some(cache) = c.mtp_expert_cache() else {
                     return Err("Mistral 5 MTP requires active slabbed expert cache".into());
                 };
                 let cid = cache.id();
@@ -2402,11 +2402,19 @@ impl GpuMistral5 {
                         unique.push(id);
                     }
                 }
-                let loaded = c.ensure_mxfp4_experts_resident_2(
-                    &mtp.experts.switch_names,
-                    &unique,
-                    mtp.experts.plane_bytes,
-                )?;
+                // A one-pass scan of the MTP planes can evict its own earlier
+                // entries from the probation segment. Retry, touching the
+                // selected planes so a second reference promotes them.
+                let mut loaded = false;
+                for _ in 0..3 {
+                    loaded = c.ensure_mxfp4_experts_resident_2_mtp(
+                        &mtp.experts.switch_names,
+                        &unique,
+                        mtp.experts.plane_bytes,
+                    )?;
+                    if loaded { break; }
+                    let _ = c.touch_experts_2_mtp(&mtp.experts.switch_names, &unique);
+                }
                 if !loaded {
                     return Err(format!(
                         "Mistral 5 expert cache too small to hold {} MTP MXFP4 experts",
@@ -2415,7 +2423,7 @@ impl GpuMistral5 {
                 }
                 continue;
             }
-            c.touch_experts_2(&mtp.experts.switch_names, &mtp.ids_scratch[..slots])?;
+            c.touch_experts_2_mtp(&mtp.experts.switch_names, &mtp.ids_scratch[..slots])?;
             break;
         }
         let h_out = if want_h_last { mtp.hout_scratch.clone() } else { Vec::new() };
@@ -2510,7 +2518,7 @@ impl GpuMistral5 {
             mtp.ids_scratch.resize(total_slots, 0);
 
             let slabs = {
-                let Some(cache) = c.expert_cache() else {
+                let Some(cache) = c.mtp_expert_cache() else {
                     return Err("Mistral 5 MTP requires active slabbed expert cache".into());
                 };
                 let cid = cache.id();
@@ -2661,7 +2669,7 @@ impl GpuMistral5 {
                 if (st & 2) != 0 {
                     break;
                 }
-                c.touch_experts_2(&mtp.experts.switch_names, &mtp.ids_scratch[s_off..s_off + s_len])?;
+                c.touch_experts_2_mtp(&mtp.experts.switch_names, &mtp.ids_scratch[s_off..s_off + s_len])?;
                 if !committed_step0 {
                     mtp.committed_pos += step0_count;
                     committed_step0 = true;
@@ -2687,11 +2695,19 @@ impl GpuMistral5 {
                         unique.push(id);
                     }
                 }
-                let loaded = c.ensure_mxfp4_experts_resident_2(
-                    &mtp.experts.switch_names,
-                    &unique,
-                    mtp.experts.plane_bytes,
-                )?;
+                // A one-pass scan of the MTP planes can evict its own earlier
+                // entries from the probation segment. Retry, touching the
+                // selected planes so a second reference promotes them.
+                let mut loaded = false;
+                for _ in 0..3 {
+                    loaded = c.ensure_mxfp4_experts_resident_2_mtp(
+                        &mtp.experts.switch_names,
+                        &unique,
+                        mtp.experts.plane_bytes,
+                    )?;
+                    if loaded { break; }
+                    let _ = c.touch_experts_2_mtp(&mtp.experts.switch_names, &unique);
+                }
                 if !loaded {
                     return Err(format!(
                         "Mistral 5 expert cache too small to hold {} MTP MXFP4 experts",
