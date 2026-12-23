@@ -1766,27 +1766,31 @@ impl Server {
                         )
                     }
                     None => {
-                        let effective_lookahead = if cfg_for_thread.lookahead > 0 {
+                        let mut effective_lookahead = if cfg_for_thread.lookahead > 0 {
                             cfg_for_thread.lookahead
                         } else if model.has_mistral5_mtp() {
                             3
                         } else {
                             0
                         };
+                        let opts = |la| SchedulerOptions {
+                            max_sequences: cfg_for_thread.max_sequences,
+                            token_budget: cfg_for_thread.token_budget,
+                            lookahead: la,
+                            max_model_len: effective_max_model_len,
+                            prefix_cache_entries: cfg_for_thread.prefix_cache_entries,
+                        };
+                        let mut s = match Scheduler::with_options(&model, None, opts(effective_lookahead)) {
+                            Err(error) if cfg_for_thread.lookahead == 0 && effective_lookahead > 0 && error.contains("lookahead requires resident") => {
+                                eprintln!("warning: speculative decoding unavailable for this checkpoint ({error}); continuing without it");
+                                effective_lookahead = 0;
+                                Scheduler::with_options(&model, None, opts(0))
+                            }
+                            other => other,
+                        };
                         if effective_lookahead > 0 && model.has_mistral5_mtp() {
                             builtin_mtp_depth = effective_lookahead;
                         }
-                        let mut s = Scheduler::with_options(
-                            &model,
-                            None,
-                            SchedulerOptions {
-                                max_sequences: cfg_for_thread.max_sequences,
-                                token_budget: cfg_for_thread.token_budget,
-                                lookahead: effective_lookahead,
-                                max_model_len: effective_max_model_len,
-                                prefix_cache_entries: cfg_for_thread.prefix_cache_entries,
-                            },
-                        );
                         if let Ok(ref mut sched) = s {
                             if effective_lookahead > 0 && builtin_mtp_depth == 0 {
                                 sched.set_draft_tokenizer(&chat_tok.tokenizer);

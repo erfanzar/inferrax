@@ -961,24 +961,28 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
             )?
         }
         None => {
-            let eff_la = if lookahead > 0 {
+            let mut eff_la = if lookahead > 0 {
                 lookahead
             } else if model.has_mistral5_mtp() {
                 3
             } else {
                 0
             };
-            let mut s = Scheduler::with_options(
-                &model,
-                None,
-                SchedulerOptions {
-                    max_sequences: 1,
-                    token_budget: 24576,
-                    lookahead: eff_la,
-                    max_model_len: effective_len,
-                    prefix_cache_entries: 4,
-                },
-            )?;
+            let opts = |la| SchedulerOptions {
+                max_sequences: 1,
+                token_budget: 24576,
+                lookahead: la,
+                max_model_len: effective_len,
+                prefix_cache_entries: 4,
+            };
+            let mut s = match Scheduler::with_options(&model, None, opts(eff_la)) {
+                Err(error) if lookahead == 0 && eff_la > 0 && error.contains("lookahead requires resident") => {
+                    eprintln!("inferrax: speculative decoding unavailable for this checkpoint ({error}); continuing without it");
+                    eff_la = 0;
+                    Scheduler::with_options(&model, None, opts(0))?
+                }
+                other => other?,
+            };
             if eff_la > 0 && !model.has_mistral5_mtp() {
                 s.set_draft_tokenizer(formatter.tokenizer());
             }
