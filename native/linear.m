@@ -124,11 +124,13 @@ static void report(char *error, size_t capacity, NSString *message) {
     id mtl4;
     id m5;
     id q35;
+    id prim;
     id prefill_arena;
     NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *quant_psos;
     uint32_t act_quant; // 0=Off, 1=Auto, 2=Int8, 3=Fp8, 4=MxFp4
     bool has_metal40;
     bool has_metal41;
+    bool has_native_nax;
     EmlxPrivPool *priv_pool;
     id<MTLComputePipelineState> pipelines[PipelineCount];
     id<MTLComputePipelineState> u4_nax_128;
@@ -157,6 +159,7 @@ static void report(char *error, size_t capacity, NSString *message) {
     mtl4_untrack_buffer(quant_scratch);
     mtl4_untrack_buffer(qsa_scores);
     mtl4_untrack_buffer(qsa_sel_blocks);
+    prim = nil;
     q35 = nil;
     m5 = nil;
     mtl4 = nil;
@@ -227,6 +230,7 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
         linear->act_quant = 1u; // Auto
         linear->has_metal40 = false;
         linear->has_metal41 = false;
+        linear->has_native_nax = [device supportsFamily:(MTLGPUFamily)1010];
         linear->priv_pool = [EmlxPrivPool new];
         linear->priv_pool->bufs = [NSMutableArray array];
         NSString *source = [NSString stringWithUTF8String:shader_source];
@@ -1660,3 +1664,4 @@ void emlx_memory_stats(void *handle, uint64_t *phys_cur, uint64_t *phys_peak,
 #include "prefill.inc"
 #include "mistral5.inc"
 #include "qwen35.inc"
+#include "primitives.inc"

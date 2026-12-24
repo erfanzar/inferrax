@@ -1,7 +1,9 @@
 //! Read-only SafeTensors access. Keep the packed shards file-backed and slice only
 //! the requested projection, expert or embedding row.
+use crate::backend::DeviceBuf;
 use crate::experts::{ExpertCache, ExpertStats, Payload};
-use crate::linear::{Affine, Input, Linear, Packed, Projection};
+use crate::linear::{Affine, Input, Linear, Packed, Projection, QuantProjection};
+use crate::lora::LoraAdapter;
 use crate::prism::Prism;
 use crate::quant::{ActQuantMode, QuantFormat, QuantMatrix};
 use half::{bf16, f16};
@@ -15,6 +17,7 @@ use std::fs::File;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_SHARED_ID: AtomicU64 = AtomicU64::new(1);
@@ -72,6 +75,8 @@ pub struct Checkpoint {
     entry_names: Vec<String>,
     aux_buffers: RefCell<HashMap<String, Rc<Packed>>>,
     qwen4_template: RefCell<Option<Rc<crate::qwen4::Qwen4Template>>>,
+    lora: Option<Arc<LoraAdapter>>,
+    lora_gpu: RefCell<Option<Rc<DeviceBuf>>>,
     prism: Option<Prism>,
     gpu: OnceCell<Linear>,
 }
@@ -240,6 +245,8 @@ impl Checkpoint {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self { dir: dir.to_path_buf(), config, eos, entries, entry_index, entry_names, aux_buffers: RefCell::new(HashMap::new()),
             qwen4_template: RefCell::new(None),
+            lora: None,
+            lora_gpu: RefCell::new(None),
             mmap_metal: RefCell::new(HashMap::new()),
             shards, sources, experts: None, prism, gpu: OnceCell::new(),
             shared_budget: 0, shared_used: Cell::new(0),
@@ -257,6 +264,42 @@ impl Checkpoint {
     }
 
     pub fn kv_fp16(&self) -> bool { self.kv_fp16 }
+
+    /// Load and attach a validated PEFT LoRA adapter directory (`adapter_config.json`
+    /// + `adapter_model.safetensors`).
+    ///
+    /// # Safety
+    /// Adapter SafeTensors files inside `dir` must remain immutable while this checkpoint
+    /// (or any decoder created from it) is alive.
+    pub unsafe fn load_lora(&mut self, dir: &Path) -> Result<(), String> {
+        // SAFETY: caller upholds the immutability invariant for `dir`.
+        let adapter = unsafe { LoraAdapter::open(dir)? };
+        self.set_lora(Some(Arc::new(adapter)));
+        Ok(())
+    }
+
+    /// Attach a pre-loaded [`LoraAdapter`] (or `None` to detach).
+    pub fn set_lora(&mut self, adapter: Option<Arc<LoraAdapter>>) {
+        self.lora = adapter;
+        *self.lora_gpu.borrow_mut() = None;
+    }
+
+    /// Borrow the currently attached LoRA adapter, if any.
+    pub fn lora(&self) -> Option<&Arc<LoraAdapter>> { self.lora.as_ref() }
+
+    pub(crate) fn has_cached_lora_buf(&self) -> bool { self.lora_gpu.borrow().is_some() }
+
+    /// Share one uploaded BF16 LoRA device buffer across all concurrent decoders of this checkpoint.
+    pub(crate) fn get_or_init_lora_buf(
+        &self, build: impl FnOnce() -> Result<DeviceBuf, String>,
+    ) -> Result<Rc<DeviceBuf>, String> {
+        if let Some(existing) = self.lora_gpu.borrow().as_ref() {
+            return Ok(Rc::clone(existing));
+        }
+        let buf = Rc::new(build()?);
+        *self.lora_gpu.borrow_mut() = Some(Rc::clone(&buf));
+        Ok(buf)
+    }
 
     /// Quantize eligible target-model shared/dense projections at load time into `fmt`
     /// (e.g. `QuantFormat::NvFp4`, `MxFp4`, `Int8Row`, `Int4Row`). `None` uses on-disk format.
@@ -1578,6 +1621,470 @@ impl Checkpoint {
             });
         }
         Ok(outputs)
+    }
+}
+
+/// Validated descriptor for a 3D stacked `[num_experts, rows, cols]` expert weight tensor
+/// stored in native `NVFP4`, `MXFP8`, `MXFP4`, or dense `BF16`/`F16`/`F32` format.
+#[derive(Clone, Debug)]
+pub(crate) struct StackedExpertSpec {
+    pub weight_key: String,
+    pub scale_key: Option<String>,
+    pub quant_format: Option<QuantFormat>,
+    pub num_experts: usize,
+    pub rows: usize,
+    pub cols: usize,
+    /// Per-expert weight byte length (also equals scale offset inside slabbed slices).
+    pub data_bytes: usize,
+    /// Per-expert tensor scale (`amax[e] / outer_scale_denominator` for NVFP4; `1.0` otherwise).
+    pub expert_scales: Vec<f32>,
+    /// True when each expert's `(weight_slice, scale_slice)` is 256-byte aligned and can DMA
+    /// straight into `ExpertCache`'s SLRU Metal slab pool with zero host repacking.
+    pub slab_aligned: bool,
+}
+
+impl Checkpoint {
+    /// Inspect a 3D stacked expert tensor `[num_experts, rows, raw_cols]` with optional
+    /// companion scale / per-expert amax / outer-scale-denominator tensors.
+    ///
+    /// Supports:
+    /// - **NVFP4**: `U8` weights (`raw_cols = cols / 2`) + `F8_E4M3` or `U8` scales (`cols / 16`)
+    ///   + optional `amax[num_experts]` and `outer_scale_denominator[1]` (`scale = amax / denom`).
+    /// - **MXFP8**: `F8_E4M3` weights (`raw_cols = cols`) + `U8` UE8M0 scales (`cols / 32`).
+    /// - **Dense**: `BF16` / `F16` / `F32` weights (`scale_key` absent).
+    pub(crate) fn inspect_stacked_expert(
+        &self,
+        weight_key: &str,
+        scale_key: Option<&str>,
+        amax_key: Option<&str>,
+        denom_key: Option<&str>,
+    ) -> Result<StackedExpertSpec, String> {
+        let w = self.entry(weight_key)?;
+        if w.shape.len() != 3 || w.shape.contains(&0) {
+            return Err(format!("{weight_key}: expected 3D expert tensor, found {:?}", w.shape));
+        }
+        let num_experts = w.shape[0];
+        let rows = w.shape[1];
+        let raw_cols = w.shape[2];
+
+        let scale_entry = match scale_key {
+            Some(sk) if self.has(sk) => Some((sk, self.entry(sk)?)),
+            _ => None,
+        };
+
+        if let Some((sk, s)) = scale_entry {
+            if s.shape.len() != 3 || s.shape[0] != num_experts || s.shape[1] != rows {
+                return Err(format!(
+                    "{sk}: scale shape {:?} does not match {weight_key} {:?}",
+                    s.shape, w.shape
+                ));
+            }
+            let (fmt, cols) = if w.dtype == Dtype::U8
+                && matches!(s.dtype, Dtype::F8_E4M3 | Dtype::U8)
+                && s.shape[2] * 16 == raw_cols * 2
+            {
+                (QuantFormat::NvFp4, raw_cols * 2)
+            } else if w.dtype == Dtype::F8_E4M3
+                && s.dtype == Dtype::U8
+                && s.shape[2] * 32 == raw_cols
+            {
+                (QuantFormat::MxFp8, raw_cols)
+            } else if w.dtype == Dtype::U8
+                && s.dtype == Dtype::U8
+                && s.shape[2] * 32 == raw_cols * 2
+            {
+                (QuantFormat::MxFp4, raw_cols * 2)
+            } else {
+                return Err(format!(
+                    "{weight_key}: unsupported native-quant expert layout w={:?} {:?}, s={:?} {:?}",
+                    w.dtype, w.shape, s.dtype, s.shape
+                ));
+            };
+
+            let ql = fmt.layout(rows, cols)?;
+            let w_per = w.range.len() / num_experts;
+            let s_per = s.range.len() / num_experts;
+            if w_per != ql.data_bytes || s_per != ql.scales_bytes {
+                return Err(format!(
+                    "{weight_key}: per-expert bytes ({w_per}, {s_per}) != {} layout ({}, {})",
+                    fmt.name(),
+                    ql.data_bytes,
+                    ql.scales_bytes
+                ));
+            }
+
+            let mut expert_scales = vec![1.0f32; num_experts];
+            if fmt == QuantFormat::NvFp4 {
+                if let Some(ak) = amax_key.filter(|k| self.has(k)) {
+                    let amax = self.values(ak)?;
+                    if amax.len() != num_experts {
+                        return Err(format!("{ak}: expected {num_experts} amax entries, found {}", amax.len()));
+                    }
+                    let denom = if let Some(dk) = denom_key.filter(|k| self.has(k)) {
+                        let dv = self.values(dk)?;
+                        let d0 = *dv.first().ok_or_else(|| format!("{dk}: empty denominator"))?;
+                        if !d0.is_finite() || d0 <= 0.0 {
+                            return Err(format!("{dk}: invalid denominator {d0}"));
+                        }
+                        d0
+                    } else {
+                        1.0f32
+                    };
+                    for (dst, &a) in expert_scales.iter_mut().zip(&amax) {
+                        let sc = a / denom;
+                        *dst = if sc > 0.0 && sc.is_finite() { sc } else { 1.0 };
+                    }
+                }
+            }
+
+            let slab_aligned = (w_per + s_per) >= 16384
+                && w_per.is_multiple_of(256)
+                && s_per.is_multiple_of(256)
+                && ql.scales_offset == w_per
+                && ql.total_bytes == w_per + s_per;
+
+            return Ok(StackedExpertSpec {
+                weight_key: weight_key.to_owned(),
+                scale_key: Some(sk.to_owned()),
+                quant_format: Some(fmt),
+                num_experts,
+                rows,
+                cols,
+                data_bytes: w_per,
+                expert_scales,
+                slab_aligned,
+            });
+        }
+
+        if !matches!(w.dtype, Dtype::BF16 | Dtype::F16 | Dtype::F32) {
+            return Err(format!("{weight_key}: unsupported dense expert dtype {:?}", w.dtype));
+        }
+        Ok(StackedExpertSpec {
+            weight_key: weight_key.to_owned(),
+            scale_key: None,
+            quant_format: None,
+            num_experts,
+            rows,
+            cols: raw_cols,
+            data_bytes: w.range.len() / num_experts,
+            expert_scales: vec![1.0f32; num_experts],
+            slab_aligned: false,
+        })
+    }
+
+    /// Prefetch a native-quantized (`NVFP4`/`MXFP8`/`MXFP4`) 3D expert slice into the
+    /// bounded SLRU Metal slab pool (`ExpertCache`) with zero host copy.
+    pub(crate) fn prefetch_stacked_quant_expert(
+        &self,
+        spec: &StackedExpertSpec,
+        index: usize,
+    ) -> Result<(), String> {
+        if !spec.slab_aligned || index >= spec.num_experts {
+            return Ok(());
+        }
+        let Some(cache) = &self.experts else { return Ok(()); };
+        if cache.borrow().contains(&spec.weight_key, index) {
+            return Ok(());
+        }
+        let Some(scale_key) = spec.scale_key.as_deref() else { return Ok(()); };
+        let w = self.entry(&spec.weight_key)?;
+        let s = self.entry(scale_key)?;
+        let w_per = w.range.len() / spec.num_experts;
+        let s_per = s.range.len() / spec.num_experts;
+        let ranges = vec![
+            (w.shard, w.range.start + index * w_per..w.range.start + (index + 1) * w_per),
+            (s.shard, s.range.start + index * s_per..s.range.start + (index + 1) * s_per),
+        ];
+        cache
+            .borrow_mut()
+            .schedule(&spec.weight_key, index, ranges, Some((self.gpu()?, false)))
+    }
+
+    /// Run a batch of selected experts against `spec` in a single Metal GPU submission.
+    ///
+    /// Uses `ExpertCache`'s SLRU slab pool whenever enabled and 256-byte aligned; otherwise
+    /// packs directly from mmap via `QuantMatrix::from_raw_planes` (or dense `apply_many`).
+    pub(crate) fn project_stacked_experts(
+        &self,
+        spec: &StackedExpertSpec,
+        jobs: &[(usize, &[f32])],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let w = self.entry(&spec.weight_key)?;
+        let w_per = w.range.len() / spec.num_experts;
+
+        let Some(fmt) = spec.quant_format else {
+            // Dense BF16/F16/F32 expert fallback (e.g. tiny synthetic unit-test fixtures).
+            let w_bytes = self.data(w);
+            let mut projs = Vec::with_capacity(jobs.len());
+            for &(expert_idx, x) in jobs {
+                if expert_idx >= spec.num_experts {
+                    return Err(format!("{}: expert {expert_idx} out of bounds", spec.weight_key));
+                }
+                let slice = &w_bytes[expert_idx * w_per..(expert_idx + 1) * w_per];
+                projs.push(Projection {
+                    x: Input::Host(x),
+                    packed: None,
+                    rows: spec.rows,
+                    dtype: w.dtype,
+                    data: slice,
+                    affine: None,
+                });
+            }
+            return self.gpu()?.apply_many(&projs);
+        };
+
+        let scale_key = spec.scale_key.as_deref().ok_or("missing scale_key for quantized expert")?;
+        let s = self.entry(scale_key)?;
+        let s_per = s.range.len() / spec.num_experts;
+
+        // Fast path: stream through bounded SLRU Metal slabs when available.
+        if spec.slab_aligned && self.experts.is_some() {
+            for &(expert_idx, _) in jobs {
+                self.prefetch_stacked_quant_expert(spec, expert_idx)?;
+            }
+            let mut payloads = Vec::with_capacity(jobs.len());
+            if let Some(cache) = &self.experts {
+                let mut rw = cache.borrow_mut();
+                for &(expert_idx, _) in jobs {
+                    payloads.push(rw.get(&spec.weight_key, expert_idx)?);
+                }
+            }
+            if payloads.iter().all(|p| p.as_ref().is_some_and(|pl| pl.packed().is_some())) {
+                let mut qjobs = Vec::with_capacity(jobs.len());
+                for (&(expert_idx, x), pl) in jobs.iter().zip(&payloads) {
+                    let packed = pl
+                        .as_ref()
+                        .and_then(|p| p.packed())
+                        .ok_or("missing slab buffer")?;
+                    qjobs.push(QuantProjection {
+                        x,
+                        packed,
+                        rows: spec.rows,
+                        format: fmt,
+                        tensor_scale: spec.expert_scales[expert_idx],
+                    });
+                }
+                return self.gpu()?.apply_quant_many(&qjobs);
+            }
+        }
+
+        // Direct uncached path (small synthetic fixtures or --expert-cache-mib 0).
+        let gpu = self.gpu()?;
+        let w_bytes = self.data(w);
+        let s_bytes = self.data(s);
+        let mut temp_packed = Vec::with_capacity(jobs.len());
+        for &(expert_idx, _) in jobs {
+            if expert_idx >= spec.num_experts {
+                return Err(format!("{}: expert {expert_idx} out of bounds", spec.weight_key));
+            }
+            let w_slice = &w_bytes[expert_idx * w_per..(expert_idx + 1) * w_per];
+            let s_slice = &s_bytes[expert_idx * s_per..(expert_idx + 1) * s_per];
+            let ts = spec.expert_scales[expert_idx];
+            let qm = QuantMatrix::from_raw_planes(fmt, spec.rows, spec.cols, w_slice, s_slice, ts)?;
+            let buf = gpu
+                .upload_quant_packed(qm.as_bytes(), fmt, ts)
+                .ok_or("failed to upload native-quant expert buffer")?;
+            temp_packed.push(buf);
+        }
+        let mut qjobs = Vec::with_capacity(jobs.len());
+        for (&(expert_idx, x), buf) in jobs.iter().zip(&temp_packed) {
+            qjobs.push(QuantProjection {
+                x,
+                packed: buf,
+                rows: spec.rows,
+                format: fmt,
+                tensor_scale: spec.expert_scales[expert_idx],
+            });
+        }
+        gpu.apply_quant_many(&qjobs)
+    }
+
+    /// Project a batch of exact tensor names (without appending `.weight`), automatically
+    /// reusing the shared GPU weight cache and `--quant` settings. Adjacent entries targeting
+    /// the same weight matrix coalesce automatically into a single Metal tiled GEMM.
+    pub(crate) fn project_exact_many(&self, jobs: &[(&str, &[f32])]) -> Result<Vec<Vec<f32>>, String> {
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut projs = Vec::with_capacity(jobs.len());
+        for &(tensor_name, x) in jobs {
+            let id = self
+                .entry_id(tensor_name)
+                .ok_or_else(|| format!("missing tensor {tensor_name}"))?;
+            let base = tensor_name.strip_suffix(".weight").unwrap_or(tensor_name);
+            let m = self.projection_matrix_by_id(id, base)?;
+            if x.len() != m.width {
+                return Err(format!(
+                    "{tensor_name}: input width {} != expected {}",
+                    x.len(),
+                    m.width
+                ));
+            }
+            projs.push(Projection {
+                x: Input::Host(x),
+                packed: m.packed,
+                rows: m.rows,
+                dtype: m.dtype,
+                data: m.data,
+                affine: m.affine,
+            });
+        }
+        self.gpu()?.apply_many(&projs)
+    }
+
+    /// Return the hardware-agnostic [`ComputeBackend`] for this checkpoint.
+    ///
+    /// On Apple Silicon macOS this wraps the shared Metal queue; future CUDA,
+    /// ROCm, or CPU backends plug into this exact seam with zero model changes.
+    pub(crate) fn compute_backend(&self) -> Result<Box<dyn crate::backend::ComputeBackend + '_>, String> {
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Box::new(crate::backend::metal::MetalBackend::new(self.gpu()?)))
+        }
+    }
+
+    /// Resolve a resident GPU [`WeightRef`] for an exact tensor name (loading/quantizing
+    /// it into the shared GPU cache when `shared_budget > 0`). Returns `Ok(None)` if the
+    /// weight is not resident or uses a dtype unsupported by `PrimOp::Linear`.
+    pub(crate) fn packed_weight_ref(
+        &self,
+        tensor_name: &str,
+    ) -> Result<Option<crate::backend::WeightRef>, String> {
+        let id = self
+            .entry_id(tensor_name)
+            .ok_or_else(|| format!("missing tensor {tensor_name}"))?;
+        let base = tensor_name.strip_suffix(".weight").unwrap_or(tensor_name);
+        let m = self.projection_matrix_by_id(id, base)?;
+        let Some(packed) = m.packed else {
+            return Ok(None);
+        };
+        let (format, tensor_scale) = if let Some((fmt, ts)) = m.quant {
+            (fmt, ts)
+        } else if m.affine.is_none() && m.dtype == Dtype::BF16 {
+            (QuantFormat::Bf16, 1.0)
+        } else if m.affine.is_none() && m.dtype == Dtype::F16 {
+            (QuantFormat::Fp16, 1.0)
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(crate::backend::WeightRef {
+            raw_handle: packed.handle.as_ptr() as usize,
+            offset: packed.offset,
+            rows: m.rows,
+            cols: m.width,
+            format,
+            tensor_scale,
+        }))
+    }
+
+    /// True when the slab-backed expert cache is active for single-CB indirect MoE.
+    pub(crate) fn has_slab_expert_cache(&self) -> bool {
+        self.experts
+            .as_ref()
+            .is_some_and(|c| c.borrow().slab_enabled() && c.borrow().budget() >= (64 << 20))
+    }
+
+    /// Current cache generations for `(w13_key, w2_key)` so models only refresh GPU
+    /// resident expert address tables when an expert is loaded or evicted.
+    pub(crate) fn expert_key_generations(&self, w13_key: &str, w2_key: &str) -> Option<(u64, u64)> {
+        let cache = self.experts.as_ref()?.borrow();
+        Some((cache.key_generation(w13_key), cache.key_generation(w2_key)))
+    }
+
+    /// Populate `dst` (`len == w13.num_experts`) with live device addresses of resident
+    /// `(w13, w2)` slab slices. Missing experts receive `addr = 0`.
+    pub(crate) fn fill_expert_slots(
+        &self,
+        w13: &StackedExpertSpec,
+        w2: &StackedExpertSpec,
+        dst: &mut [crate::backend::PrimExpertSlot],
+    ) -> bool {
+        let Some(cache_cell) = &self.experts else {
+            return false;
+        };
+        let cache = cache_cell.borrow();
+        if !cache.slab_enabled() || dst.len() < w13.num_experts {
+            return false;
+        }
+        let a13 = cache.ready_addrs(&w13.weight_key);
+        let a2 = cache.ready_addrs(&w2.weight_key);
+        let sc13 = w13.data_bytes as u32;
+        let sc2 = w2.data_bytes as u32;
+        for e in 0..w13.num_experts {
+            let addr13 = a13.map_or(0, |t| t[e].0);
+            let addr2 = a2.map_or(0, |t| t[e].0);
+            dst[e] = crate::backend::PrimExpertSlot {
+                w13_addr: addr13,
+                w2_addr: addr2,
+                w13_tscale: w13.expert_scales[e],
+                w2_tscale: w2.expert_scales[e],
+                w13_sc_off: sc13,
+                w2_sc_off: sc2,
+            };
+        }
+        true
+    }
+
+    /// Active slab handles backing `ExpertCache` (for `ComputeBackend::exec`).
+    pub(crate) fn expert_slab_refs(&self) -> Vec<crate::backend::SlabRef> {
+        let Some(cache_cell) = &self.experts else {
+            return Vec::new();
+        };
+        let cache = cache_cell.borrow();
+        cache
+            .slab_handles()
+            .iter()
+            .map(|&p| crate::backend::SlabRef { raw_handle: p as usize })
+            .collect()
+    }
+
+    /// Concurrently schedule and resolve all missed `(layer_idx, expert_id)` pairs
+    /// into `ExpertCache` slabs so the next replay sees 100% resident GPU addresses.
+    pub(crate) fn resolve_stacked_expert_misses(
+        &self,
+        misses: &[(usize, usize)],
+        specs: &[(&StackedExpertSpec, &StackedExpertSpec)],
+    ) -> Result<(), String> {
+        if misses.is_empty() {
+            return Ok(());
+        }
+        // Phase 1: enqueue every missing (w13, w2) across the async reader thread pool.
+        for &(layer, eid) in misses {
+            let (w13, w2) = specs[layer];
+            self.prefetch_stacked_quant_expert(w13, eid)?;
+            self.prefetch_stacked_quant_expert(w2, eid)?;
+        }
+        // Phase 2: wait for DMA completion into slabs so `ready_addrs` is published.
+        if let Some(cache_cell) = &self.experts {
+            let mut cache = cache_cell.borrow_mut();
+            for &(layer, eid) in misses {
+                let (w13, w2) = specs[layer];
+                let _ = cache.get(&w13.weight_key, eid)?;
+                let _ = cache.get(&w2.weight_key, eid)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Batch-touch SLRU entries for all steps completed in a single-CB GPU pass
+    /// using `ExpertCache::touch_selected_2` under a single `RefCell` borrow (O(1) slot lookup).
+    pub(crate) fn touch_stacked_experts_batch<'a>(
+        &self,
+        steps: impl Iterator<Item = (&'a [String; 2], &'a [u32])>,
+    ) -> Result<(), String> {
+        let Some(cache_cell) = &self.experts else {
+            return Ok(());
+        };
+        let mut cache = cache_cell.borrow_mut();
+        for (keys, ids) in steps {
+            if !ids.is_empty() {
+                cache.touch_selected_2(keys, ids)?;
+            }
+        }
+        Ok(())
     }
 }
 
