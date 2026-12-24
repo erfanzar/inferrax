@@ -169,6 +169,13 @@ pub(crate) struct Mistral5 {
     engine: Engine,
 }
 
+/// Sparse-indexer context ceiling. The checkpoint's own
+/// `max_position_embeddings` is 1048576; wide-residual streams are
+/// recurrent (constant state), and full-attention KV costs ~8 KB/token, so
+/// 262144 fits comfortably in unified memory. Raise only with a long-context
+/// prefill verification (indexer kernel behavior past the old 131072 bound).
+const M5_INDEXER_CTX_LIMIT: usize = 524_288;
+
 fn check_position(position: usize, index_topk: usize) -> Result<(), String> {
     // At most index_topk valid keys: the indexer cannot mask any of them.
     if position >= index_topk {
@@ -313,7 +320,7 @@ impl Mistral5 {
 
     pub(crate) fn context_limit(&self) -> usize {
         match &self.engine {
-            Engine::Gpu(gpu) if gpu.has_indexer => 131_072,
+            Engine::Gpu(gpu) if gpu.has_indexer => M5_INDEXER_CTX_LIMIT,
             _ => self.cfg.index_topk,
         }
     }
@@ -321,8 +328,8 @@ impl Mistral5 {
     pub(crate) fn check_position(&self, pos: usize) -> Result<(), String> {
         match &self.engine {
             Engine::Gpu(gpu) if gpu.has_indexer => {
-                if pos >= 131_072 {
-                    return Err("Mistral Large 5 context limit of 131072 reached".into());
+                if pos >= M5_INDEXER_CTX_LIMIT {
+                    return Err(format!("Mistral Large 5 context limit of {M5_INDEXER_CTX_LIMIT} reached"));
                 }
                 Ok(())
             }
