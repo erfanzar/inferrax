@@ -277,6 +277,21 @@ fn serves_openai_and_anthropic_sync_and_streaming_endpoints() {
     let v: Value = serde_json::from_str(&body).unwrap();
     assert!(v["input_tokens"].as_u64().unwrap() > 0);
 
+    // Disabling parallel tools adds an instruction to the prompt even when counting only.
+    let count_with_tools = |disable: bool| {
+        let req = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"name": "lookup", "input_schema": {"type": "object", "properties": {}}}],
+            "tool_choice": {"type": "auto", "disable_parallel_tool_use": disable}
+        })
+        .to_string();
+        let (st, _, body) = http_call(addr, "POST", "/v1/messages/count_tokens", Some(&req));
+        assert_eq!(st, 200, "body={body}");
+        serde_json::from_str::<Value>(&body).unwrap()["input_tokens"].as_u64().unwrap()
+    };
+    assert!(count_with_tools(true) > count_with_tools(false));
+
     // 6. Anthropic /v1/messages (non-streaming, with ?beta=true, cache_control, Turn 1 -> Turn 2 cache hit!)
     let req = json!({
         "model": "test-model",

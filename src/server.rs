@@ -3343,6 +3343,17 @@ fn parse_anthropic_tool_choice(val: Option<&Value>) -> ToolChoice {
     }
 }
 
+fn anthropic_render_options(tool_choice: Option<&Value>) -> RenderOptions {
+    RenderOptions {
+        tool_choice: parse_anthropic_tool_choice(tool_choice),
+        response_format: ResponseFormat::Text,
+        parallel_tool_calls: tool_choice
+            .and_then(|tc| tc.get("disable_parallel_tool_use"))
+            .and_then(Value::as_bool)
+            .map(|disable| !disable),
+    }
+}
+
 fn parse_response_format(val: Option<&Value>) -> ResponseFormat {
     let Some(Value::Object(map)) = val else {
         return ResponseFormat::Text;
@@ -4178,11 +4189,7 @@ fn handle_anthropic_count_tokens(stream: &mut TcpStream, body: &[u8], state: &Sh
     };
     let tools = parse_anthropic_tools(val.get("tools"));
     let effort = resolve_anthropic_effort(&val, &state.config.default_thinking);
-    let opts = RenderOptions {
-        tool_choice: parse_anthropic_tool_choice(val.get("tool_choice")),
-        response_format: ResponseFormat::Text,
-        parallel_tool_calls: None,
-    };
+    let opts = anthropic_render_options(val.get("tool_choice"));
     match state.tokenizer.render_chat_multimodal(
         &messages,
         &tools,
@@ -4405,15 +4412,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
     };
     let tools = parse_anthropic_tools(val.get("tools"));
     let effort = resolve_anthropic_effort(&val, &state.config.default_thinking);
-    let opts = RenderOptions {
-        tool_choice: parse_anthropic_tool_choice(val.get("tool_choice")),
-        response_format: ResponseFormat::Text,
-        parallel_tool_calls: val
-            .get("tool_choice")
-            .and_then(|tc| tc.get("disable_parallel_tool_use"))
-            .and_then(Value::as_bool)
-            .map(|disable| !disable),
-    };
+    let opts = anthropic_render_options(val.get("tool_choice"));
     let has_cache_control = anthropic_has_cache_control(&val);
     let cache_enabled = state.config.prefix_cache_entries > 0;
     let (prompt_ids, initial_think_close, checkpoints, multimodal) = match state
