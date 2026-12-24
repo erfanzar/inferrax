@@ -46,6 +46,11 @@ struct AffineLayout {
     dtype: Dtype,
     scales: (usize, Range<usize>),
     biases: (usize, Range<usize>),
+    /// F16 scale/bias params converted to bf16 once at layout build
+    /// (MLX 8-bit exports store them as F16; the GPU seq8 kernels decode
+    /// bf16 only). Same byte length, so shard ranges stay valid.
+    conv_scales: Option<Box<[u8]>>,
+    conv_biases: Option<Box<[u8]>>,
 }
 
 /// The files in a checkpoint directory must remain unchanged while it is open.
@@ -83,6 +88,17 @@ fn json(path: &Path) -> Result<Value, String> {
     }
     serde_json::from_reader(std::io::BufReader::new(file))
         .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Convert MLX-exported F16 affine scale/bias params to bf16 so CPU fast
+/// arms and the GPU seq8 kernels (bf16-only) decode one convention.
+fn f16_params_to_bf16(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for c in bytes.chunks_exact(2) {
+        let v = f16::from_le_bytes([c[0], c[1]]).to_f32();
+        out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+    }
+    out
 }
 
 fn floats(dtype: Dtype, bytes: &[u8]) -> Result<Vec<f32>, String> {
@@ -910,9 +926,25 @@ impl Checkpoint {
             }
         };
         matrix.width = cols * 32 / layout.bits;
+        fn trim<'a>(conv: Option<&'a [u8]>, bytes: &'a [u8], count: usize, index: usize) -> &'a [u8] {
+            // Converted buffers hold the whole tensor; trim to this expert
+            // exactly like part() does for shard slices.
+            let src: &'a [u8] = conv.unwrap_or(bytes);
+            let size = src.len() / count;
+            &src[index * size..(index + 1) * size]
+        }
         matrix.affine = Some(Affine {
             bits: layout.bits, group: layout.group, dtype: layout.dtype,
-            scales: part(layout.scales.0, &layout.scales.1), biases: part(layout.biases.0, &layout.biases.1),
+            scales: trim(
+                layout.conv_scales.as_deref(),
+                &self.shards[layout.scales.0].bytes()[layout.scales.1.clone()],
+                count, index,
+            ),
+            biases: trim(
+                layout.conv_biases.as_deref(),
+                &self.shards[layout.biases.0].bytes()[layout.biases.1.clone()],
+                count, index,
+            ),
         });
         Ok(matrix)
     }
@@ -1029,10 +1061,25 @@ impl Checkpoint {
         {
             return Err(format!("invalid scales/biases for {base}: expected {expected:?}, found {:?} and {:?}", scales.shape, biases.shape));
         }
-        Ok(AffineLayout {
+        let mut layout = AffineLayout {
             bits, group, dtype: scales.dtype,
             scales: (scales.shard, scales.range.clone()), biases: (biases.shard, biases.range.clone()),
-        })
+            conv_scales: None, conv_biases: None,
+        };
+        if layout.dtype == Dtype::F16 {
+            // MLX 8-bit exports carry F16 scale/bias params, but every
+            // consumer below (CPU fast arms, seq8 GPU kernels, lane_packed)
+            // decodes bf16. Convert once here, 2 bytes -> 2 bytes, so all
+            // shard ranges and shapes stay valid and one convention wins.
+            let sc = f16_params_to_bf16(&self.shards[layout.scales.0].bytes()[layout.scales.1.clone()]);
+            let bi = f16_params_to_bf16(&self.shards[layout.biases.0].bytes()[layout.biases.1.clone()]);
+            if !sc.is_empty() && sc.len() == layout.scales.1.len() && bi.len() == layout.biases.1.len() {
+                layout.conv_scales = Some(sc.into_boxed_slice());
+                layout.conv_biases = Some(bi.into_boxed_slice());
+                layout.dtype = Dtype::BF16;
+            }
+        }
+        Ok(layout)
     }
 
     fn row_matrix_into(&self, m: Matrix<'_>, base: &str, row: usize, dst: &mut Vec<f32>) -> Result<usize, String> {
@@ -1357,7 +1404,11 @@ impl Checkpoint {
             add("biases", q.biases.len())?;
         }
         let lanes = m.affine.is_some_and(|q| q.lane_packed(m.width));
-        cache.borrow_mut().schedule(base, index, ranges, Some((self.gpu()?, lanes)))
+        // MLX 8-bit exports store scale/bias params as F16; the plane's GPU
+        // decode reads bf16, so the reader converts spans after the read.
+        // Dense keys have no .scales entry; only affine params can be F16.
+        let conv_f16 = self.entry(&format!("{base}.scales")).is_ok_and(|e| e.dtype == Dtype::F16);
+        cache.borrow_mut().schedule(base, index, ranges, Some((self.gpu()?, lanes)), conv_f16)
     }
 
     /// Bulk-ensure all `unique_ids` experts of `switch_names` (gate/up/down) are resident
@@ -1640,7 +1691,9 @@ impl Checkpoint {
             (w.shard, w.range.start + index * w_per..w.range.start + (index + 1) * w_per),
             (s.shard, s.range.start + index * s_per..s.range.start + (index + 1) * s_per),
         ];
-        cache.borrow_mut().schedule(base, index, ranges, Some((self.gpu()?, false)))
+        // Dense keys have no .scales entry; only affine params can be F16.
+        let conv_f16 = self.entry(&format!("{base}.scales")).is_ok_and(|e| e.dtype == Dtype::F16);
+        cache.borrow_mut().schedule(base, index, ranges, Some((self.gpu()?, false)), conv_f16)
     }
 
     pub(crate) fn ensure_mxfp4_experts_resident_2(
