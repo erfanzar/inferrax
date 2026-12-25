@@ -348,3 +348,77 @@ fn serves_openai_and_anthropic_sync_and_streaming_endpoints() {
     shutdown.store(true, Ordering::Relaxed);
     handle.join().unwrap();
 }
+
+#[test]
+fn qwen35_uses_its_own_thinking_prompt() {
+    use inferrax::server::{ChatFormatter, ChatTurn};
+    use tokenizers::{AddedToken, Tokenizer};
+
+    let fixture = Fixture::new();
+    let path = fixture.0.join("tokenizer.json");
+    let mut tokenizer = Tokenizer::from_file(&path).unwrap();
+    // Keep single and double newlines distinct even with the fixture's whitespace pre-tokenizer.
+    let tokens = [
+        "<think>",
+        "</think>",
+        "\n",
+        "\n\n",
+        "system",
+        "user",
+        "assistant",
+    ];
+    tokenizer
+        .add_special_tokens(tokens.map(|s| AddedToken::from(s, true)))
+        .unwrap();
+    tokenizer.save(path, false).unwrap();
+
+    let turn = |role: &str, content: &str| ChatTurn {
+        role: role.into(),
+        content: content.into(),
+        reasoning: String::new(),
+    };
+    let turns = [turn("system", "hello"), turn("user", "world")];
+    let prompt = "<|im_start|>system\nhello<|im_end|>\n<|im_start|>user\nworld<|im_end|>\n<|im_start|>assistant\n";
+    for (model, effort, prefix, suffix) in [
+        ("qwen3_5", "off", "", "<think>\n\n</think>\n\n"),
+        ("qwen3_5_text", "off", "", "<think>\n\n</think>\n\n"),
+        (
+            "qwen3_5_text",
+            "high",
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n",
+            "<think>",
+        ),
+        (
+            "qwen4_moe_text",
+            "off",
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n",
+            "<think></think>",
+        ),
+    ] {
+        let chat = ChatFormatter::load(&fixture.0, model, vec![4]).unwrap();
+        let (ids, _) = chat.render(&turns, effort).unwrap();
+        let expected = tokenizer
+            .encode(format!("{prefix}{prompt}{suffix}"), false)
+            .unwrap();
+        assert_eq!(ids, expected.get_ids(), "{model} {effort}");
+    }
+
+    // Earlier assistant turns do not carry a thinking block into the next user query.
+    let history = [
+        turn("user", "hello"),
+        turn("assistant", "hello"),
+        turn("user", "world"),
+    ];
+    let chat = ChatFormatter::load(&fixture.0, "qwen3_5", vec![4]).unwrap();
+    let (ids, _) = chat.render(&history, "off").unwrap();
+    let expected = tokenizer
+        .encode(
+            concat!(
+                "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\nhello<|im_end|>\n",
+                "<|im_start|>user\nworld<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+            ),
+            false,
+        )
+        .unwrap();
+    assert_eq!(ids, expected.get_ids());
+}

@@ -197,12 +197,7 @@ impl ChatFormatter {
     }
 
     pub fn template_name(&self) -> &'static str {
-        match self.0.kind {
-            TemplateKind::Qwen4 => "qwen4",
-            TemplateKind::ChatMl => "chatml",
-            TemplateKind::Mistral => "mistral",
-            TemplateKind::Raw => "raw",
-        }
+        self.0.kind.name()
     }
 
     pub fn tokenizer(&self) -> &Tokenizer {
@@ -264,10 +259,23 @@ impl ChatStream {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TemplateKind {
+    Qwen35,
     Qwen4,
     ChatMl,
     Mistral,
     Raw,
+}
+
+impl TemplateKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Qwen35 => "qwen3_5",
+            Self::Qwen4 => "qwen4",
+            Self::ChatMl => "chatml",
+            Self::Mistral => "mistral",
+            Self::Raw => "raw",
+        }
+    }
 }
 
 struct ChatTokenizer {
@@ -326,13 +334,18 @@ impl ChatTokenizer {
         let mistral_tool_results_open = tokenizer.token_to_id("[TOOL_RESULTS]");
         let mistral_tool_results_close = tokenizer.token_to_id("[/TOOL_RESULTS]");
 
-        let kind = if (model_type.starts_with("qwen4") || model_type.starts_with("qwen3_5"))
+        let qwen35 = model_type.starts_with("qwen3_5");
+        let kind = if (model_type.starts_with("qwen4") || qwen35)
             && im_start.is_some()
             && im_end.is_some()
             && think_open.is_some()
             && think_close.is_some()
         {
-            TemplateKind::Qwen4
+            if qwen35 {
+                TemplateKind::Qwen35
+            } else {
+                TemplateKind::Qwen4
+            }
         } else if im_start.is_some() && im_end.is_some() {
             TemplateKind::ChatMl
         } else if inst_open.is_some() && inst_close.is_some() {
@@ -498,29 +511,51 @@ impl ChatTokenizer {
         let mut spans = Vec::new();
         let initial_think_close: Option<&'static str>;
         match self.kind {
-            TemplateKind::Qwen4 => {
+            TemplateKind::Qwen35 | TemplateKind::Qwen4 => {
+                let qwen35_off = self.kind == TemplateKind::Qwen35 && effort == "off";
                 let im_s = self.im_start.unwrap();
                 let im_e = self.im_end.unwrap();
                 let th_s = self.think_open.unwrap();
                 let th_e = self.think_close.unwrap();
                 let nl = self.encode_plain("\n")?;
 
-                // Qwen4 control system block (matches tokenizer_config.json chat_template).
-                ids.push(im_s);
-                let mut sys_head = format!("system\nReasoning effort is set to {effort}.");
+                // The Qwen3.5 non-thinking template uses an empty thinking block
+                // instead of the Qwen4 effort instruction. Keep enabled modes unchanged.
+                let mut sys_head = if qwen35_off {
+                    String::new()
+                } else {
+                    format!("Reasoning effort is set to {effort}.")
+                };
                 if !effective_tools.is_empty() {
-                    sys_head.push_str("\n\n");
+                    if !sys_head.is_empty() {
+                        sys_head.push_str("\n\n");
+                    }
                     sys_head.push_str(&render_qwen_tools(effective_tools));
                 }
-                if !extra_sys.is_empty() {
-                    sys_head.push_str(&extra_sys);
+                sys_head.push_str(&extra_sys);
+                if !sys_head.is_empty() {
+                    ids.push(im_s);
+                    ids.extend(self.encode_plain(&format!("system\n{}", sys_head.trim_start()))?);
+                    ids.push(im_e);
+                    ids.extend(&nl);
+                    boundaries.push(ids.len());
                 }
-                ids.extend(self.encode_plain(&sys_head)?);
-                ids.push(im_e);
-                ids.extend(&nl);
-                boundaries.push(ids.len());
 
-                for msg in messages {
+                let thinking_block = |ids: &mut Vec<u32>, reasoning: &str| -> Result<(), String> {
+                    ids.push(th_s);
+                    if qwen35_off {
+                        // Encode paired newlines together: they can be a single token.
+                        ids.extend(self.encode_plain(&format!("\n{}\n", reasoning.trim()))?);
+                        ids.push(th_e);
+                        ids.extend(self.encode_plain("\n\n")?);
+                    } else {
+                        ids.extend(self.encode_plain(reasoning)?);
+                        ids.push(th_e);
+                    }
+                    Ok(())
+                };
+                let last_user = messages.iter().rposition(|msg| msg.role == "user");
+                for (i, msg) in messages.iter().enumerate() {
                     match msg.role.as_str() {
                         "system" | "developer" => {
                             ids.push(im_s);
@@ -539,11 +574,10 @@ impl ChatTokenizer {
                         "assistant" => {
                             ids.push(im_s);
                             ids.extend(self.encode_plain("assistant\n")?);
-                            ids.push(th_s);
-                            if !msg.reasoning.is_empty() {
-                                ids.extend(self.encode_plain(&msg.reasoning)?);
+                            // Qwen3.5 only keeps reasoning for the current user turn.
+                            if !qwen35_off || last_user.is_none_or(|last| i > last) {
+                                thinking_block(&mut ids, &msg.reasoning)?;
                             }
-                            ids.push(th_e);
                             if !msg.content.is_empty() {
                                 ids.extend(self.encode_plain(&msg.content)?);
                             }
@@ -569,11 +603,11 @@ impl ChatTokenizer {
                 }
                 ids.push(im_s);
                 ids.extend(self.encode_plain("assistant\n")?);
-                ids.push(th_s);
                 if effort == "off" {
-                    ids.push(th_e);
+                    thinking_block(&mut ids, "")?;
                     initial_think_close = None;
                 } else {
+                    ids.push(th_s);
                     initial_think_close = Some("</think>");
                 }
             }
@@ -2200,12 +2234,7 @@ impl Server {
     }
 
     pub fn template_name(&self) -> &'static str {
-        match self.shared.tokenizer.kind {
-            TemplateKind::Qwen4 => "qwen4",
-            TemplateKind::ChatMl => "chatml",
-            TemplateKind::Mistral => "mistral",
-            TemplateKind::Raw => "raw",
-        }
+        self.shared.tokenizer.kind.name()
     }
 
     /// Run the HTTP accept loop until [`shutdown_handle`](Self::shutdown_handle) is set.
@@ -2466,7 +2495,7 @@ fn anthropic_error(stream: &mut TcpStream, status: u16, reason: &str, err_type: 
 fn model_card_json(state: &SharedState, id: &str) -> Value {
     let supports_thinking = matches!(
         state.tokenizer.kind,
-        TemplateKind::Qwen4 | TemplateKind::Mistral
+        TemplateKind::Qwen35 | TemplateKind::Qwen4 | TemplateKind::Mistral
     );
     build_model_card_with_vision(
         id,
@@ -2630,12 +2659,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") | ("GET", "/") => {
             let st = state.stats.lock().map(|g| g.clone()).unwrap_or_default();
-            let template = match state.tokenizer.kind {
-                TemplateKind::Qwen4 => "qwen4",
-                TemplateKind::ChatMl => "chatml",
-                TemplateKind::Mistral => "mistral",
-                TemplateKind::Raw => "raw",
-            };
+            let template = state.tokenizer.kind.name();
             write_json_response(
                 &mut stream,
                 200,
