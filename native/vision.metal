@@ -96,6 +96,77 @@ kernel void vision_layernorm(device const float *x [[buffer(0)]],
     }
 }
 
+// RMSNorm (no bias): y = x * rsqrt(mean(x^2) + eps) * weight.
+// Grid: (rows, 1, 1), threads: (256, 1, 1).
+kernel void vision_rmsnorm(device const float *x [[buffer(0)]],
+                           device const uchar *w [[buffer(1)]],
+                           device float *y [[buffer(2)]],
+                           constant VisionNormParams &p [[buffer(3)]],
+                           uint row [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (row >= p.rows) return;
+    threadgroup float partials[8];
+    threadgroup float tg_inv;
+    device const float *xr = x + ulong(row) * p.cols;
+    device float *yr = y + ulong(row) * p.cols;
+
+    float vsum = 0.0f;
+    for (uint i = tid; i < p.cols; i += 256u) {
+        float v = xr[i];
+        vsum += v * v;
+    }
+    float sg_v = simd_sum(vsum);
+    if (lane == 0u) partials[sg] = sg_v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tot = simd_sum(lane < 8u ? partials[lane] : 0.0f);
+        if (lane == 0u) tg_inv = rsqrt(tot / float(p.cols) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float inv = tg_inv;
+    for (uint i = tid; i < p.cols; i += 256u) {
+        float wv = v_read_val(w, i, p.w_dtype);
+        yr[i] = xr[i] * inv * wv;
+    }
+}
+
+// Elementwise SwiGLU in-place: gate[i] = silu(gate[i]) * up[i].
+kernel void vision_swiglu_mul(device float *gate [[buffer(0)]],
+                              device const float *up [[buffer(1)]],
+                              constant uint &count [[buffer(2)]],
+                              uint gid [[thread_position_in_grid]]) {
+    if (gid >= count) return;
+    float g = gate[gid];
+    float silu = g / (1.0f + exp(-g));
+    gate[gid] = silu * up[gid];
+}
+
+struct VisionUnfoldParams {
+    uint out_toks, hidden, merge_sq, pad;
+};
+
+// Transpose merge-block ordered tokens [out_toks, merge_sq, hidden] into
+// channel-first PyTorch F.unfold layout [out_toks, hidden, merge_sq] for Mistral3PatchMerger.
+// Grid: (out_toks, 1, 1), threads: (256, 1, 1).
+kernel void vision_patch_merge_unfold(device const float *src [[buffer(0)]],
+                                      device float *dst [[buffer(1)]],
+                                      constant VisionUnfoldParams &p [[buffer(2)]],
+                                      uint tok [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+    if (tok >= p.out_toks) return;
+    uint merge_dim = p.hidden * p.merge_sq;
+    device const float *sr = src + ulong(tok) * merge_dim;
+    device float *dr = dst + ulong(tok) * merge_dim;
+    for (uint i = tid; i < merge_dim; i += 256u) {
+        uint d = i / p.merge_sq;
+        uint s = i - d * p.merge_sq;
+        dr[i] = sr[ulong(s) * p.hidden + d];
+    }
+}
+
 struct VisionGemmParams {
     uint m, n, k;
     uint w_dtype, b_dtype, has_bias, act_mode, pad;

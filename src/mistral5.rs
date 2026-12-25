@@ -7,6 +7,7 @@ use crate::checkpoint::Checkpoint;
 use crate::experts::MAX_RESIDENT_EXPERTS;
 use crate::linear::{NativeProjection, Packed, prefill::PrefillMoeTile};
 use crate::metal_error;
+use crate::vision::PromptMultimodal;
 use safetensors::Dtype;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -336,22 +337,30 @@ impl Mistral5 {
         tokens: &[u32],
         start_pos: usize,
         emit_greedy: bool,
+        mm: Option<&PromptMultimodal>,
     ) -> Result<(Vec<f32>, Option<u32>), String> {
         if tokens.is_empty() {
             return Err("empty Mistral5 chunk".into());
         }
         match &mut self.engine {
-            Engine::Gpu(gpu) => gpu.forward_chunk(c, &self.cfg, tokens, start_pos, emit_greedy),
+            Engine::Gpu(gpu) => gpu.forward_chunk(c, &self.cfg, tokens, start_pos, emit_greedy, mm),
             Engine::Cpu(layers) => {
                 let cfg = &self.cfg;
                 let mut hidden = Vec::new();
                 for (offset, &token) in tokens.iter().enumerate() {
-                    let embedding = c.row("language_model.model.embed_tokens", token as usize)?;
-                    check_len("embed_tokens", &embedding, cfg.hidden)?;
+                    let pos = start_pos + offset;
+                    let embedding = if let Some(emb) = mm.and_then(|m| m.embed_at(pos)) {
+                        check_len("vision embedding", emb, cfg.hidden)?;
+                        emb.to_vec()
+                    } else {
+                        let e = c.row("language_model.model.embed_tokens", token as usize)?;
+                        check_len("embed_tokens", &e, cfg.hidden)?;
+                        e
+                    };
                     let mut streams = vec![embedding; cfg.streams];
                     for (i, layer) in layers.iter_mut().enumerate() {
                         layer.forward(c, cfg, &format!("{MODEL}.layers.{i}"), &mut streams)
-                            .map_err(|e| format!("position {}: {e}", start_pos + offset))?;
+                            .map_err(|e| format!("position {pos}: {e}"))?;
                     }
                     hidden = read_normed(
                         c,
@@ -1218,6 +1227,7 @@ impl GpuMistral5 {
         tokens: &[u32],
         start_pos: usize,
         emit_greedy: bool,
+        mm: Option<&PromptMultimodal>,
     ) -> Result<(Vec<f32>, Option<u32>), String> {
         if self.pending_gdp_restore.is_some()
             && m5_prefill_min_tokens() > 0
@@ -1225,16 +1235,16 @@ impl GpuMistral5 {
         {
             // Flush deferred MTP GDP rollback with 1 token so the remaining suffix
             // runs through fast Metal 4.1 NAX prefill instead of decode tiles.
-            let _ = self.forward_tile(c, cfg, &tokens[..1], start_pos, false, false)?;
-            if let Some(res) = self.try_prefill(c, cfg, &tokens[1..], start_pos + 1, emit_greedy)? {
+            let _ = self.forward_tile(c, cfg, &tokens[..1], start_pos, false, false, mm)?;
+            if let Some(res) = self.try_prefill(c, cfg, &tokens[1..], start_pos + 1, emit_greedy, mm)? {
                 return Ok(res);
             }
-            return self.forward_chunk_tiled(c, cfg, &tokens[1..], start_pos + 1, emit_greedy);
+            return self.forward_chunk_tiled(c, cfg, &tokens[1..], start_pos + 1, emit_greedy, mm);
         }
-        if let Some(res) = self.try_prefill(c, cfg, tokens, start_pos, emit_greedy)? {
+        if let Some(res) = self.try_prefill(c, cfg, tokens, start_pos, emit_greedy, mm)? {
             return Ok(res);
         }
-        self.forward_chunk_tiled(c, cfg, tokens, start_pos, emit_greedy)
+        self.forward_chunk_tiled(c, cfg, tokens, start_pos, emit_greedy, mm)
     }
 
     fn forward_chunk_tiled(
@@ -1244,6 +1254,7 @@ impl GpuMistral5 {
         tokens: &[u32],
         start_pos: usize,
         emit_greedy: bool,
+        mm: Option<&PromptMultimodal>,
     ) -> Result<(Vec<f32>, Option<u32>), String> {
         let mut last_hidden = Vec::new();
         let mut last_greedy = None;
@@ -1259,6 +1270,7 @@ impl GpuMistral5 {
                 pos,
                 is_last_tile,
                 is_last_tile && emit_greedy,
+                mm,
             )?;
             if is_last_tile {
                 last_hidden = h;
@@ -1355,7 +1367,12 @@ impl GpuMistral5 {
         })
     }
 
-    fn flush_mtp_pending_kv_nax(&mut self, c: &Checkpoint, cfg: &Config) -> Result<(), String> {
+    fn flush_mtp_pending_kv_nax(
+        &mut self,
+        c: &Checkpoint,
+        cfg: &Config,
+        mm: Option<&PromptMultimodal>,
+    ) -> Result<(), String> {
         let hidden = cfg.hidden;
         let embed_id = self.embed_id;
         let idx_heads = self.idx_heads;
@@ -1374,12 +1391,8 @@ impl GpuMistral5 {
         mtp.emb_scratch.clear();
         mtp.emb_scratch.reserve(count * hidden);
         let mut row = Vec::with_capacity(hidden);
-        for &tok in &toks {
-            row.clear();
-            let n = c.row_into_by_id(embed_id, "language_model.model.embed_tokens", tok as usize, &mut row)?;
-            if n != hidden {
-                return Err(format!("embed_tokens: expected {hidden}, got {n}"));
-            }
+        for (idx, &tok) in toks.iter().enumerate() {
+            load_token_embed(c, embed_id, tok, base_pos + idx + 1, hidden, mm, &mut row)?;
             mtp.emb_scratch.extend_from_slice(&row);
         }
 
@@ -1475,6 +1488,7 @@ impl GpuMistral5 {
         tokens: &[u32],
         start_pos: usize,
         emit_greedy: bool,
+        mm: Option<&PromptMultimodal>,
     ) -> Result<Option<(Vec<f32>, Option<u32>)>, String> {
         let min_tok = m5_prefill_min_tokens();
         if min_tok == 0
@@ -1534,12 +1548,8 @@ impl GpuMistral5 {
             let t0 = prof.then(std::time::Instant::now);
             streams_host.clear();
             streams_host.reserve(p * 3 * hidden);
-            for &tok in slab_tokens {
-                emb_row.clear();
-                let n = c.row_into_by_id(self.embed_id, "language_model.model.embed_tokens", tok as usize, &mut emb_row)?;
-                if n != hidden {
-                    return Err(format!("embed_tokens: expected {hidden}, got {n}"));
-                }
+            for (idx, &tok) in slab_tokens.iter().enumerate() {
+                load_token_embed(c, self.embed_id, tok, slab_pos + idx, hidden, mm, &mut emb_row)?;
                 for _ in 0..3 {
                     streams_host.extend_from_slice(&emb_row);
                 }
@@ -1893,7 +1903,7 @@ impl GpuMistral5 {
                         }
                         mtp.last_target_h = Some(final_h_buf[(p - 1) * hidden..p * hidden].to_vec());
                     }
-                    self.flush_mtp_pending_kv_nax(c, cfg)?;
+                    self.flush_mtp_pending_kv_nax(c, cfg, mm)?;
                     if let Some(t) = tmtp0 { t_mtp += t.elapsed().as_secs_f64() * 1000.0; }
                 }
 
@@ -1929,11 +1939,12 @@ impl GpuMistral5 {
         base_pos: usize,
         do_readout: bool,
         do_greedy: bool,
+        mm: Option<&PromptMultimodal>,
     ) -> Result<(Vec<f32>, Option<u32>), String> {
         let mtp_active = self.mtp.as_ref().is_some_and(|m| m.active);
         let need_readout = do_readout || mtp_active;
         let (greedy_ids, greedy_ok) = self.forward_tile_ext(
-            c, cfg, tokens, base_pos, need_readout, do_readout && do_greedy, true, false,
+            c, cfg, tokens, base_pos, need_readout, do_readout && do_greedy, true, false, mm,
         )?;
         let count = tokens.len();
         let hidden = cfg.hidden;
@@ -1950,8 +1961,10 @@ impl GpuMistral5 {
                 mtp.last_target_h = Some(self.final_buf[(count - 1) * hidden..count * hidden].to_vec());
             }
             // Keep pending_tokens bounded during long prefills (leave < M5_BATCH_TOKENS
-            // so propose_mtp combines the final remainder + anchor into 1 GPU pass).
-            self.flush_mtp_pending(c, cfg, M5_BATCH_TOKENS - 1)?;
+            // so propose_mtp combines the final remainder + anchor into 1 GPU pass;
+            // flush completely on multimodal chunks while vision embeddings are in scope).
+            let keep = if mm.is_some() { 0 } else { M5_BATCH_TOKENS - 1 };
+            self.flush_mtp_pending(c, cfg, keep, mm)?;
         }
         let final_hidden = if do_readout {
             self.final_buf[(count - 1) * hidden..count * hidden].to_vec()
@@ -1972,22 +1985,19 @@ impl GpuMistral5 {
         do_greedy: bool,
         greedy_last_only: bool,
         record_gdp_snaps: bool,
+        mm: Option<&PromptMultimodal>,
     ) -> Result<([u32; M5_BATCH_TOKENS], bool), String> {
         let count = tokens.len();
         let hidden = cfg.hidden;
         let n_layers = self.layers.len();
         let slots = count * cfg.top_k;
 
-        // Populate 3 identical wide-residual streams per token from embed_tokens.
+        // Populate 3 identical wide-residual streams per token from embed_tokens (or vision embeds).
         self.streams_buf.clear();
         self.streams_buf.reserve(count * 3 * hidden);
         let mut emb = Vec::with_capacity(hidden);
-        for &tok in tokens {
-            emb.clear();
-            let n = c.row_into_by_id(self.embed_id, "language_model.model.embed_tokens", tok as usize, &mut emb)?;
-            if n != hidden {
-                return Err(format!("embed_tokens: expected {hidden}, got {n}"));
-            }
+        for (idx, &tok) in tokens.iter().enumerate() {
+            load_token_embed(c, self.embed_id, tok, base_pos + idx, hidden, mm, &mut emb)?;
             for _ in 0..3 {
                 self.streams_buf.extend_from_slice(&emb);
             }
@@ -2229,6 +2239,7 @@ impl GpuMistral5 {
         base_pos: usize,
         do_greedy: bool,
         want_h_last: bool,
+        mm: Option<&PromptMultimodal>,
     ) -> Result<(Option<u32>, Vec<f32>), String> {
         let count = tokens.len();
         let hidden = cfg.hidden;
@@ -2250,12 +2261,8 @@ impl GpuMistral5 {
         mtp.emb_scratch.clear();
         mtp.emb_scratch.reserve(count * hidden);
         let mut row = Vec::with_capacity(hidden);
-        for &tok in tokens {
-            row.clear();
-            let n = c.row_into_by_id(embed_id, "language_model.model.embed_tokens", tok as usize, &mut row)?;
-            if n != hidden {
-                return Err(format!("embed_tokens: expected {hidden}, got {n}"));
-            }
+        for (idx, &tok) in tokens.iter().enumerate() {
+            load_token_embed(c, embed_id, tok, base_pos + idx + 1, hidden, mm, &mut row)?;
             mtp.emb_scratch.extend_from_slice(&row);
         }
         let slots = count * cfg.top_k;
@@ -2443,7 +2450,13 @@ impl GpuMistral5 {
         Ok((do_greedy.then_some(greedy_tok), h_out))
     }
 
-    fn flush_mtp_pending(&mut self, c: &Checkpoint, cfg: &Config, keep_at_most: usize) -> Result<(), String> {
+    fn flush_mtp_pending(
+        &mut self,
+        c: &Checkpoint,
+        cfg: &Config,
+        keep_at_most: usize,
+        mm: Option<&PromptMultimodal>,
+    ) -> Result<(), String> {
         let hidden = cfg.hidden;
         // Fast zero-expert NAX KV sync when flushing prefix pairs before anchor_token!
         let n_pending = match &self.mtp {
@@ -2453,7 +2466,7 @@ impl GpuMistral5 {
         if n_pending > keep_at_most && keep_at_most == 0 {
             if let Ok(gpu) = c.gpu() {
                 if unsafe { emlx_m5_prefill_supported(gpu.handle_ptr()) } {
-                    return self.flush_mtp_pending_kv_nax(c, cfg);
+                    return self.flush_mtp_pending_kv_nax(c, cfg, mm);
                 }
             }
         }
@@ -2474,7 +2487,7 @@ impl GpuMistral5 {
                 let base = m.committed_pos;
                 (toks, h_in, base)
             };
-            let _ = self.run_mtp_batch(c, cfg, &toks, &h_in, base_pos, false, false)?;
+            let _ = self.run_mtp_batch(c, cfg, &toks, &h_in, base_pos, false, false, mm)?;
             self.mtp.as_mut().unwrap().committed_pos += take;
         }
     }
@@ -2751,7 +2764,7 @@ impl GpuMistral5 {
             return Ok(Vec::new());
         }
         if self.mtp.as_ref().is_some_and(|m| m.pending_tokens.len() >= 2) {
-            self.flush_mtp_pending(c, cfg, 0)?;
+            self.flush_mtp_pending(c, cfg, 0, None)?;
         }
         if let Some(m) = &mut self.mtp {
             if let Some(prev_h) = m.last_target_h.take() {
@@ -2760,7 +2773,7 @@ impl GpuMistral5 {
             }
         }
         let step_cap = self.max_tile.min(M5_BATCH_TOKENS).max(1);
-        self.flush_mtp_pending(c, cfg, step_cap)?;
+        self.flush_mtp_pending(c, cfg, step_cap, None)?;
         let (toks, h_in, base_pos) = {
             let m = self.mtp.as_mut().unwrap();
             let toks = std::mem::take(&mut m.pending_tokens);
@@ -2777,7 +2790,7 @@ impl GpuMistral5 {
         }
         let n_commit = toks.len();
         let (d1_opt, mut cur_h) = self.run_mtp_batch(
-            c, cfg, &toks, &h_in, base_pos, true, max_drafts > 1,
+            c, cfg, &toks, &h_in, base_pos, true, max_drafts > 1, None,
         )?;
         self.mtp.as_mut().unwrap().committed_pos += n_commit;
         let d1 = d1_opt.ok_or("missing Mistral 5 MTP draft token")?;
@@ -2788,7 +2801,7 @@ impl GpuMistral5 {
         for step in 1..max_drafts {
             let want_h = step + 1 < max_drafts;
             let (dn_opt, next_h) = self.run_mtp_batch(
-                c, cfg, &[cur_tok], &cur_h, tent_pos, true, want_h,
+                c, cfg, &[cur_tok], &cur_h, tent_pos, true, want_h, None,
             )?;
             let dn = dn_opt.ok_or("missing Mistral 5 MTP recursive draft token")?;
             drafts.push(dn);
@@ -2812,7 +2825,7 @@ impl GpuMistral5 {
         }
         let hidden = cfg.hidden;
         let res = self.forward_tile_ext(
-            c, cfg, tokens, start_pos, true, true, false, true,
+            c, cfg, tokens, start_pos, true, true, false, true, None,
         );
         let (greedy_ids, greedy_ok) = match res {
             Ok((ids, true)) => (ids, true),
@@ -2824,7 +2837,7 @@ impl GpuMistral5 {
                     .all(|l| !l.snap_buf.is_null() && !l.state_buf.is_null());
                 if all_snapped {
                     self.pending_gdp_restore = Some(0);
-                    let (_, tok) = self.forward_tile(c, cfg, &tokens[..1], start_pos, true, true)?;
+                    let (_, tok) = self.forward_tile(c, cfg, &tokens[..1], start_pos, true, true, None)?;
                     let id = tok.ok_or("missing fallback greedy token")?;
                     return Ok((vec![id], 1));
                 }
@@ -2866,6 +2879,30 @@ fn vector_cached<'a>(c: &'a Checkpoint, name: &str, len: usize) -> Result<Cow<'a
         return Err(format!("{name}: expected [{len}], got {shape:?}"));
     }
     c.cached_values(name)
+}
+
+fn load_token_embed(
+    c: &Checkpoint,
+    embed_id: usize,
+    tok: u32,
+    pos: usize,
+    hidden: usize,
+    mm: Option<&PromptMultimodal>,
+    out: &mut Vec<f32>,
+) -> Result<(), String> {
+    out.clear();
+    if let Some(emb) = mm.and_then(|m| m.embed_at(pos)) {
+        if emb.len() != hidden {
+            return Err(format!("vision embedding at pos {pos}: expected {hidden}, got {}", emb.len()));
+        }
+        out.extend_from_slice(emb);
+        return Ok(());
+    }
+    let n = c.row_into_by_id(embed_id, "language_model.model.embed_tokens", tok as usize, out)?;
+    if n != hidden {
+        return Err(format!("embed_tokens: expected {hidden}, got {n}"));
+    }
+    Ok(())
 }
 
 fn check_len(name: &str, x: &[f32], expected: usize) -> Result<(), String> {

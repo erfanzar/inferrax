@@ -18,7 +18,7 @@ use crate::{
     ui::{self, CompletedReqView, DashboardSample, LiveReqView, RequestLog, log_server_request},
     vision::{
         EncodedImage, ImageInput, ImageSpan, PromptMultimodal, VisionConfig, VisionEncoder,
-        decode_and_resize_rgb, smart_resize,
+        VisionKind, decode_and_resize_rgb, pixtral_resize, smart_resize,
     },
 };
 use serde_json::{Map, Value, json};
@@ -431,18 +431,47 @@ impl ChatTokenizer {
             let idx_str = &after[..end_pos];
             if let Ok(idx) = idx_str.parse::<usize>() {
                 if let Some(img) = images.get(idx) {
-                    ids.push(vcfg.vision_start_token_id);
-                    let start = ids.len();
-                    ids.resize(start + img.n_tokens, vcfg.image_token_id);
-                    spans.push(ImageSpan {
-                        start,
-                        grid_thw: img.grid_thw,
-                        n_tokens: img.n_tokens,
-                        out_hidden: img.out_hidden,
-                        hash: img.hash,
-                        embeds: Arc::clone(&img.embeds),
-                    });
-                    ids.push(vcfg.vision_end_token_id);
+                    match vcfg.kind {
+                        VisionKind::Qwen3Vl => {
+                            ids.push(vcfg.vision_start_token_id);
+                            let start = ids.len();
+                            ids.resize(start + img.n_tokens, vcfg.image_token_id);
+                            spans.push(ImageSpan {
+                                start,
+                                grid_thw: img.grid_thw,
+                                n_tokens: img.n_tokens,
+                                out_hidden: img.out_hidden,
+                                embed_offset: 0,
+                                hash: img.hash,
+                                embeds: Arc::clone(&img.embeds),
+                            });
+                            ids.push(vcfg.vision_end_token_id);
+                        }
+                        VisionKind::Pixtral => {
+                            let ms = vcfg.spatial_merge_size.max(1);
+                            let merged_h = (img.grid_thw[1] as usize / ms).max(1);
+                            let merged_w = (img.grid_thw[2] as usize / ms).max(1);
+                            let break_tok = vcfg.image_break_token_id.unwrap_or(vcfg.vision_end_token_id);
+                            for r in 0..merged_h {
+                                let start = ids.len();
+                                ids.resize(start + merged_w, vcfg.image_token_id);
+                                spans.push(ImageSpan {
+                                    start,
+                                    grid_thw: [1, ms as u32, img.grid_thw[2]],
+                                    n_tokens: merged_w,
+                                    out_hidden: img.out_hidden,
+                                    embed_offset: r * merged_w * img.out_hidden,
+                                    hash: img.hash,
+                                    embeds: Arc::clone(&img.embeds),
+                                });
+                                ids.push(if r + 1 < merged_h {
+                                    break_tok
+                                } else {
+                                    vcfg.vision_end_token_id
+                                });
+                            }
+                        }
+                    }
                 }
             }
             rest = &after[end_pos + MARKER_END.len_utf8()..];
@@ -692,7 +721,7 @@ impl ChatTokenizer {
                                 ids.extend(self.encode_plain("\n\n")?);
                                 system_buf.clear();
                             }
-                            ids.extend(self.encode_plain(&msg.content)?);
+                            self.encode_content_with_images(&msg.content, vcfg, images, &mut ids, &mut spans)?;
                             ids.push(ic);
                             boundaries.push(ids.len());
                         }
@@ -701,11 +730,11 @@ impl ChatTokenizer {
                                 (self.mistral_tool_results_open, self.mistral_tool_results_close)
                             {
                                 ids.push(tro);
-                                ids.extend(self.encode_plain(&msg.content)?);
+                                self.encode_content_with_images(&msg.content, vcfg, images, &mut ids, &mut spans)?;
                                 ids.push(trc);
                             } else {
                                 ids.push(io);
-                                ids.extend(self.encode_plain(&msg.content)?);
+                                self.encode_content_with_images(&msg.content, vcfg, images, &mut ids, &mut spans)?;
                                 ids.push(ic);
                             }
                             boundaries.push(ids.len());
@@ -788,14 +817,17 @@ impl ChatTokenizer {
             ids.extend(self.encode_plain(" ")?);
         }
         let multimodal = if let (Some(vc), false) = (vcfg, spans.is_empty()) {
-            Some(Arc::new(PromptMultimodal::build(
-                ids.len(),
-                spans,
-                vc.spatial_merge_size,
-                vc.mrope_section,
-                vc.mrope_interleaved,
-                vc.rotary_pairs,
-            )))
+            Some(Arc::new(match vc.kind {
+                VisionKind::Qwen3Vl => PromptMultimodal::build(
+                    ids.len(),
+                    spans,
+                    vc.spatial_merge_size,
+                    vc.mrope_section,
+                    vc.mrope_interleaved,
+                    vc.rotary_pairs,
+                ),
+                VisionKind::Pixtral => PromptMultimodal::build_1d(ids.len(), spans),
+            }))
         } else {
             None
         };
@@ -4154,7 +4186,11 @@ fn handle_anthropic_count_tokens(stream: &mut TcpStream, body: &[u8], state: &Sh
                     return;
                 }
             };
-            let (th, tw) = match smart_resize(sh, sw, vc.factor(), vc.min_pixels, vc.max_pixels) {
+            let resize_res = match vc.kind {
+                VisionKind::Qwen3Vl => smart_resize(sh, sw, vc.factor(), vc.min_pixels, vc.max_pixels),
+                VisionKind::Pixtral => pixtral_resize(sh, sw, vc.max_edge, vc.factor()),
+            };
+            let (th, tw) = match resize_res {
                 Ok(v) => v,
                 Err(e) => {
                     anthropic_error(stream, 400, "Bad Request", "invalid_request_error", &e);
@@ -5051,5 +5087,125 @@ mod tests {
             }]
         });
         assert!(parse_openai_messages_with_images(&remote, true).unwrap_err().contains("remote http(s)"));
+    }
+
+    #[test]
+    fn mistral_pixtral_multimodal_template_emits_row_breaks_and_embed_offsets() {
+        let tok_json = json!({
+            "version": "1.0",
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "<unk>": 0, "<s>": 1, "</s>": 2,
+                    "[INST]": 3, "[/INST]": 4,
+                    "[IMG]": 10, "[IMG_BREAK]": 12, "[IMG_END]": 13,
+                    "[MODEL_SETTINGS]": 20, "[/MODEL_SETTINGS]": 21,
+                    "hi": 30, "there": 31
+                },
+                "unk_token": "<unk>"
+            },
+            "pre_tokenizer": { "type": "Whitespace" }
+        });
+        let tokenizer = Tokenizer::from_bytes(tok_json.to_string().as_bytes()).unwrap();
+        let chat_tok = ChatTokenizer {
+            tokenizer,
+            kind: TemplateKind::Mistral,
+            eos_ids: vec![2],
+            im_start: None,
+            im_end: None,
+            think_open: None,
+            think_close: None,
+            bos: Some(1),
+            eos: Some(2),
+            inst_open: Some(3),
+            inst_close: Some(4),
+            mistral_think_open: None,
+            mistral_think_close: None,
+            mistral_sys_open: None,
+            mistral_sys_close: None,
+            mistral_settings_open: Some(20),
+            mistral_settings_close: Some(21),
+            mistral_args: None,
+            mistral_tools_open: None,
+            mistral_tools_close: None,
+            mistral_tool_calls: None,
+            mistral_tool_results_open: None,
+            mistral_tool_results_close: None,
+        };
+        let vcfg = VisionConfig {
+            kind: VisionKind::Pixtral,
+            prefix: "vision_tower",
+            depth: 1,
+            hidden_size: 16,
+            intermediate_size: 32,
+            num_heads: 2,
+            head_dim: 8,
+            in_channels: 3,
+            patch_size: 14,
+            temporal_patch_size: 1,
+            spatial_merge_size: 2,
+            num_position_embeddings: 0,
+            num_grid_per_side: 0,
+            out_hidden_size: 4,
+            vision_start_token_id: 10,
+            vision_end_token_id: 13,
+            image_token_id: 10,
+            image_break_token_id: Some(12),
+            min_pixels: 0,
+            max_pixels: 0,
+            max_edge: 1540,
+            image_mean: [0.48145466, 0.4578275, 0.40821073],
+            image_std: [0.26862954, 0.26130258, 0.27577711],
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            add_pre_mm_projector_layer_norm: true,
+            proj_gelu_tanh: true,
+            adapter_bias: false,
+            mrope_section: [0; 3],
+            mrope_interleaved: false,
+            rotary_pairs: 0,
+        };
+        // 2x3 merged grid (4x6 raw patches with merge=2) => 6 image tokens across 2 rows of 3.
+        let embeds: Vec<f32> = (0..6 * 4).map(|i| i as f32 + 1.0).collect();
+        let img = EncodedImage {
+            hash: 0xdeadbeef,
+            grid_thw: [1, 4, 6],
+            n_tokens: 6,
+            out_hidden: 4,
+            embeds: Arc::new(embeds),
+        };
+        let msgs = vec![ChatMessage {
+            role: "user".into(),
+            content: "hi \u{E000}IMG_0\u{E001} there".into(),
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+        }];
+        let (ids, _, _, mm_opt) = chat_tok
+            .render_chat_multimodal(&msgs, &[], "low", &RenderOptions::default(), Some(&vcfg), &[img])
+            .unwrap();
+        let mm = mm_opt.expect("expected 1D PromptMultimodal");
+        assert!(mm.mrope_positions.is_empty(), "Mistral 5 Pixtral uses 1D positions (no MRoPE)");
+        assert_eq!(mm.spans.len(), 2, "2 merged rows should emit 2 row spans");
+
+        // Locate `[INST] hi` followed by row0: [IMG, IMG, IMG, IMG_BREAK], row1: [IMG, IMG, IMG, IMG_END], `there [/INST]`.
+        let hi_pos = ids.iter().position(|&t| t == 30).unwrap();
+        assert_eq!(
+            &ids[hi_pos..],
+            &[30, 10, 10, 10, 12, 10, 10, 10, 13, 31, 4],
+            "unexpected Pixtral token layout"
+        );
+        // Verify row0 and row1 embeddings and that [IMG_BREAK] / [IMG_END] return None.
+        let img_start = hi_pos + 1;
+        for c in 0..3 {
+            let expected: Vec<f32> = (0..4).map(|k| (c * 4 + k + 1) as f32).collect();
+            assert_eq!(mm.embed_at(img_start + c), Some(expected.as_slice()));
+        }
+        assert_eq!(mm.embed_at(img_start + 3), None); // [IMG_BREAK]
+        for c in 0..3 {
+            let expected: Vec<f32> = (0..4).map(|k| ((3 + c) * 4 + k + 1) as f32).collect();
+            assert_eq!(mm.embed_at(img_start + 4 + c), Some(expected.as_slice()));
+        }
+        assert_eq!(mm.embed_at(img_start + 7), None); // [IMG_END]
+        assert_eq!(mm.prompt_end(), ids.len());
     }
 }

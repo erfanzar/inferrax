@@ -76,6 +76,50 @@ struct VisionEncodeDesc {
     merger_fc2_b: VisionTensor,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PixtralBlockDesc {
+    attn_norm_w: VisionTensor,
+    q_w: VisionTensor,
+    k_w: VisionTensor,
+    v_w: VisionTensor,
+    o_w: VisionTensor,
+    ffn_norm_w: VisionTensor,
+    gate_w: VisionTensor,
+    up_w: VisionTensor,
+    down_w: VisionTensor,
+}
+
+#[repr(C)]
+struct PixtralEncodeDesc {
+    seq_len: u32,
+    patch_dim: u32,
+    hidden: u32,
+    intermediate: u32,
+    heads: u32,
+    head_dim: u32,
+    merge_size: u32,
+    out_hidden: u32,
+    depth: u32,
+    num_segs: u32,
+    eps: f32,
+    has_pre_norm: u32,
+    proj_gelu_tanh: u32,
+    pad: u32,
+    patches: *const f32,
+    freqs: *const f32,
+    cu_seqlens: *const u32,
+    patch_w: VisionTensor,
+    ln_pre_w: VisionTensor,
+    blocks: *const PixtralBlockDesc,
+    proj_norm_w: VisionTensor,
+    merge_w: VisionTensor,
+    lin1_w: VisionTensor,
+    lin1_b: VisionTensor,
+    lin2_w: VisionTensor,
+    lin2_b: VisionTensor,
+}
+
 unsafe extern "C" {
     fn emlx_decode_resize_image(
         bytes: *const u8,
@@ -92,6 +136,14 @@ unsafe extern "C" {
     fn emlx_vision_encode(
         shader_src: *const c_char,
         desc: *const VisionEncodeDesc,
+        out_embeddings: *mut f32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> bool;
+
+    fn emlx_pixtral_encode(
+        shader_src: *const c_char,
+        desc: *const PixtralEncodeDesc,
         out_embeddings: *mut f32,
         error: *mut c_char,
         capacity: usize,
@@ -240,6 +292,77 @@ pub fn smart_resize(
     Ok((h_bar as u32, w_bar as u32))
 }
 
+/// Resize an image for Pixtral / Mistral 3/5 vision: preserve aspect ratio under `max_edge`
+/// and align both dimensions to multiples of `factor` (`patch_size * spatial_merge_size`).
+pub fn pixtral_resize(
+    height: u32,
+    width: u32,
+    max_edge: usize,
+    factor: u32,
+) -> Result<(u32, u32), String> {
+    if height == 0 || width == 0 || factor == 0 || max_edge < factor as usize {
+        return Err("invalid pixtral image or factor dimensions".into());
+    }
+    let hi = height.max(width) as f64;
+    let lo = height.min(width) as f64;
+    if hi / lo > 200.0 {
+        return Err(format!("image aspect ratio {:.1} exceeds 200:1 limit", hi / lo));
+    }
+    let mut h = height as f64;
+    let mut w = width as f64;
+    let max_e = ((max_edge / factor as usize) * factor as usize) as f64;
+    let ratio = (h / max_e).max(w / max_e);
+    if ratio > 1.0 {
+        h = (h / ratio).floor().max(1.0);
+        w = (w / ratio).floor().max(1.0);
+    }
+    let f = factor as f64;
+    let h_bar = ((h / f).ceil().max(1.0) as usize * factor as usize).min(max_e as usize);
+    let w_bar = ((w / f).ceil().max(1.0) as usize * factor as usize).min(max_e as usize);
+    Ok((h_bar as u32, w_bar as u32))
+}
+
+/// Exact Pixtral 2D axial rotary frequencies `[seq_len, head_dim / 2]` in merge-block order
+/// `(mh, mw, mr, mc)`: height takes `inv_freq[0::2]`, width takes `inv_freq[1::2]`.
+pub fn pixtral_2d_freqs(
+    grid_h: usize,
+    grid_w: usize,
+    merge_size: usize,
+    head_dim: usize,
+    rope_theta: f32,
+) -> Vec<f32> {
+    let half_d = head_dim / 2;
+    let qtr_d = half_d / 2;
+    let mut inv_h = vec![0.0f32; qtr_d];
+    let mut inv_w = vec![0.0f32; qtr_d];
+    for k in 0..qtr_d {
+        inv_h[k] = 1.0 / rope_theta.powf((4 * k) as f32 / head_dim as f32);
+        inv_w[k] = 1.0 / rope_theta.powf((4 * k + 2) as f32 / head_dim as f32);
+    }
+    let merged_h = grid_h / merge_size;
+    let merged_w = grid_w / merge_size;
+    let seq_len = grid_h * grid_w;
+    let mut freqs = vec![0.0f32; seq_len * half_d];
+    let mut tok_idx = 0usize;
+    for mh in 0..merged_h {
+        for mw in 0..merged_w {
+            for mr in 0..merge_size {
+                for mc in 0..merge_size {
+                    let r = (mh * merge_size + mr) as f32;
+                    let col = (mw * merge_size + mc) as f32;
+                    let dst = &mut freqs[tok_idx * half_d..(tok_idx + 1) * half_d];
+                    for k in 0..qtr_d {
+                        dst[k] = r * inv_h[k];
+                        dst[qtr_d + k] = col * inv_w[k];
+                    }
+                    tok_idx += 1;
+                }
+            }
+        }
+    }
+    freqs
+}
+
 /// Decode and optionally resize raw image bytes via Apple ImageIO/CoreGraphics.
 pub fn decode_and_resize_rgb(bytes: &[u8], target_w: u32, target_h: u32) -> Result<(Vec<u8>, u32, u32), String> {
     let mut src_w = 0u32;
@@ -269,9 +392,17 @@ pub fn decode_and_resize_rgb(bytes: &[u8], target_w: u32, target_h: u32) -> Resu
     Ok((out, src_w, src_h))
 }
 
-/// Validated Qwen4 / Qwen3.5 / Qwen3-VL vision encoder configuration.
+/// Supported native Metal vision tower architectures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisionKind {
+    Qwen3Vl,
+    Pixtral,
+}
+
+/// Validated vision encoder configuration (Qwen4 / Qwen3.5 / Qwen3-VL or Mistral 5 Pixtral).
 #[derive(Clone, Debug)]
 pub struct VisionConfig {
+    pub kind: VisionKind,
     pub prefix: &'static str,
     pub depth: usize,
     pub hidden_size: usize,
@@ -288,20 +419,165 @@ pub struct VisionConfig {
     pub vision_start_token_id: u32,
     pub vision_end_token_id: u32,
     pub image_token_id: u32,
+    pub image_break_token_id: Option<u32>,
     pub min_pixels: usize,
     pub max_pixels: usize,
+    pub max_edge: usize,
     pub image_mean: [f32; 3],
     pub image_std: [f32; 3],
+    pub rope_theta: f32,
+    pub rms_norm_eps: f32,
+    pub add_pre_mm_projector_layer_norm: bool,
+    pub proj_gelu_tanh: bool,
+    pub adapter_bias: bool,
     pub mrope_section: [usize; 3],
     pub mrope_interleaved: bool,
     pub rotary_pairs: usize,
 }
 
 impl VisionConfig {
-    /// Detect a supported Qwen4 / Qwen3.5 / Qwen3-VL vision tower in `checkpoint`.
-    /// Returns `None` cleanly for text-only checkpoints (e.g. Mistral 5).
+    /// Detect a supported vision tower (Qwen4 / Qwen3.5 / Qwen3-VL or Mistral 5 Pixtral) in `checkpoint`.
     pub fn from_checkpoint(c: &Checkpoint) -> Option<Self> {
         let vc = c.config.get("vision_config").filter(|v| v.is_object())?;
+        if vc.get("model_type").and_then(Value::as_str) == Some("pixtral") {
+            return Self::from_pixtral_checkpoint(c, vc);
+        }
+        Self::from_qwen_checkpoint(c, vc)
+    }
+
+    fn from_pixtral_checkpoint(c: &Checkpoint, vc: &Value) -> Option<Self> {
+        let prefix = "vision_tower";
+        let depth = vc.get("num_hidden_layers")?.as_u64()? as usize;
+        let hidden_size = vc.get("hidden_size")?.as_u64()? as usize;
+        let intermediate_size = vc.get("intermediate_size")?.as_u64()? as usize;
+        let num_heads = vc.get("num_attention_heads")?.as_u64()? as usize;
+        let in_channels = vc.get("num_channels").and_then(Value::as_u64).unwrap_or(3) as usize;
+        let patch_size = vc.get("patch_size").and_then(Value::as_u64).unwrap_or(14) as usize;
+        let spatial_merge_size = c.config.get("spatial_merge_size").and_then(Value::as_u64).unwrap_or(2) as usize;
+        let image_size = vc.get("image_size").and_then(Value::as_u64).unwrap_or(1540) as usize;
+        let rope_theta = vc.get("rope_theta").and_then(Value::as_f64).unwrap_or(10000.0) as f32;
+        let rms_norm_eps = vc.get("rms_norm_eps").and_then(Value::as_f64).unwrap_or(1e-5) as f32;
+        let out_hidden_size = c.text().get("hidden_size")?.as_u64()? as usize;
+        if depth == 0 || num_heads == 0 || !hidden_size.is_multiple_of(num_heads)
+            || in_channels != 3 || patch_size == 0 || spatial_merge_size == 0
+        {
+            return None;
+        }
+        let head_dim = vc.get("head_dim").and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(hidden_size / num_heads);
+        if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(4) || head_dim * num_heads != hidden_size {
+            return None;
+        }
+        // Only unquantized float Pixtral towers are supported.
+        let (pw_dt, _, _) = c.raw_tensor("vision_tower.patch_conv.weight").ok()?;
+        if !matches!(pw_dt, Dtype::F32 | Dtype::F16 | Dtype::BF16) {
+            return None;
+        }
+        if !c.has("vision_tower.ln_pre.weight")
+            || !c.has("vision_tower.transformer.layers.0.attention.q_proj.weight")
+            || !c.has("multi_modal_projector.patch_merger.merging_layer.weight")
+            || !c.has("multi_modal_projector.linear_1.weight")
+            || !c.has("multi_modal_projector.linear_2.weight")
+        {
+            return None;
+        }
+        let add_pre_mm_projector_layer_norm = c.config
+            .get("add_pre_mm_projector_layer_norm")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| c.has("multi_modal_projector.norm.weight"));
+        let proj_gelu_tanh = c.config
+            .get("projector_gelu_tanh_approximate")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let adapter_bias = c.config
+            .get("adapter_bias")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let image_token_id = c.config.get("image_token_index")
+            .or_else(|| c.config.get("image_token_id"))
+            .and_then(Value::as_u64)
+            .unwrap_or(10) as u32;
+        let image_break_token_id = c.config.get("image_break_token_id")
+            .and_then(Value::as_u64)
+            .map(|v| v as u32)
+            .or(Some(12));
+        let vision_end_token_id = c.config.get("image_end_token_id")
+            .and_then(Value::as_u64)
+            .unwrap_or(13) as u32;
+
+        let mut max_edge = image_size;
+        let mut image_mean = [0.48145466f32, 0.4578275, 0.40821073];
+        let mut image_std = [0.26862954f32, 0.26130258, 0.27577711];
+
+        let pre_path = c.dir().join("preprocessor_config.json");
+        if let Ok(file) = File::open(&pre_path) {
+            if let Ok(pre) = serde_json::from_reader::<_, Value>(BufReader::new(file)) {
+                if let Some(hi) = pre.get("size").and_then(|s| s.get("longest_edge")).and_then(Value::as_u64) {
+                    max_edge = (hi as usize).min(image_size);
+                }
+                if let Some(arr) = pre.get("image_mean").and_then(Value::as_array) {
+                    if arr.len() == 3 {
+                        for i in 0..3 {
+                            if let Some(v) = arr[i].as_f64() { image_mean[i] = v as f32; }
+                        }
+                    }
+                }
+                if let Some(arr) = pre.get("image_std").and_then(Value::as_array) {
+                    if arr.len() == 3 {
+                        for i in 0..3 {
+                            if let Some(v) = arr[i].as_f64() { image_std[i] = v as f32; }
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(env_edge) = std::env::var("EMLX_VISION_MAX_EDGE") {
+            if let Ok(v) = env_edge.parse::<usize>() {
+                let factor = patch_size * spatial_merge_size;
+                if v >= factor {
+                    max_edge = v.min(image_size);
+                }
+            }
+        }
+
+        Some(Self {
+            kind: VisionKind::Pixtral,
+            prefix,
+            depth,
+            hidden_size,
+            intermediate_size,
+            num_heads,
+            head_dim,
+            in_channels,
+            patch_size,
+            temporal_patch_size: 1,
+            spatial_merge_size,
+            num_position_embeddings: 0,
+            num_grid_per_side: 0,
+            out_hidden_size,
+            vision_start_token_id: 0,
+            vision_end_token_id,
+            image_token_id,
+            image_break_token_id,
+            min_pixels: 0,
+            max_pixels: max_edge * max_edge,
+            max_edge,
+            image_mean,
+            image_std,
+            rope_theta,
+            rms_norm_eps,
+            add_pre_mm_projector_layer_norm,
+            proj_gelu_tanh,
+            adapter_bias,
+            mrope_section: [0, 0, 0],
+            mrope_interleaved: false,
+            rotary_pairs: 0,
+        })
+    }
+
+    fn from_qwen_checkpoint(c: &Checkpoint, vc: &Value) -> Option<Self> {
         let prefix = if c.has("vision_tower.patch_embed.proj.weight") {
             "vision_tower"
         } else if c.has("model.visual.patch_embed.proj.weight") {
@@ -419,6 +695,7 @@ impl VisionConfig {
         let rotary_pairs = (((text_head_dim as f64) * prf).round() as usize / 2).clamp(1, 64);
 
         Some(Self {
+            kind: VisionKind::Qwen3Vl,
             prefix,
             depth,
             hidden_size,
@@ -435,10 +712,17 @@ impl VisionConfig {
             vision_start_token_id,
             vision_end_token_id,
             image_token_id,
+            image_break_token_id: None,
             min_pixels,
             max_pixels,
+            max_edge: 0,
             image_mean,
             image_std,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-6,
+            add_pre_mm_projector_layer_norm: false,
+            proj_gelu_tanh: false,
+            adapter_bias: true,
             mrope_section,
             mrope_interleaved,
             rotary_pairs,
@@ -495,13 +779,16 @@ pub struct EncodedImage {
     pub embeds: Arc<Vec<f32>>,
 }
 
-/// One image span inside a tokenized prompt (`start .. start + n_tokens` are `<|image_pad|>` tokens).
+/// One contiguous span of vision placeholder tokens inside a tokenized prompt.
 #[derive(Clone)]
 pub struct ImageSpan {
     pub start: usize,
     pub grid_thw: [u32; 3],
     pub n_tokens: usize,
     pub out_hidden: usize,
+    /// Offset in f32 elements into `embeds` for this span (0 for single-span Qwen images,
+    /// row offset for Pixtral row-broken `[IMG]...[IMG_BREAK]` images).
+    pub embed_offset: usize,
     pub hash: u64,
     pub embeds: Arc<Vec<f32>>,
 }
@@ -528,11 +815,13 @@ pub struct ImageSpanKey {
     pub hash: u64,
 }
 
-/// Multimodal metadata attached to a prompt: vision feature spans + exact 3D MRoPE positions.
+/// Multimodal metadata attached to a prompt: vision feature spans + optional 3D MRoPE positions.
 #[derive(Clone, Default)]
 pub struct PromptMultimodal {
     pub spans: Vec<ImageSpan>,
-    /// Per-token `[t, h, w]` MRoPE coordinates for the entire prompt (`len == prompt_len`).
+    /// Total prompt length covered by this multimodal attachment.
+    pub prompt_len: usize,
+    /// Per-token `[t, h, w]` MRoPE coordinates for the entire prompt (empty for 1D models like Mistral 5).
     pub mrope_positions: Vec<[u32; 3]>,
     /// Scalar delta applied to post-prompt decode tokens: `rope_pos = seq_pos + rope_delta`.
     pub rope_delta: i32,
@@ -541,6 +830,21 @@ pub struct PromptMultimodal {
 }
 
 impl PromptMultimodal {
+    /// Build 1D multimodal prompt metadata (vision embedding spans without 3D MRoPE, e.g. Mistral 5 Pixtral).
+    pub fn build_1d(prompt_len: usize, mut spans: Vec<ImageSpan>) -> Self {
+        if spans.is_empty() {
+            return Self::default();
+        }
+        spans.sort_by_key(|s| s.start);
+        Self {
+            spans,
+            prompt_len,
+            mrope_positions: Vec::new(),
+            rope_delta: 0,
+            axis_bits: [0, 0],
+        }
+    }
+
     /// Build exact 3D MRoPE positions matching `mlx_vlm`'s `get_rope_index`.
     pub fn build(
         prompt_len: usize,
@@ -587,6 +891,7 @@ impl PromptMultimodal {
         let axis_bits = mrope_axis_bits(mrope_section, mrope_interleaved, rotary_pairs);
         Self {
             spans,
+            prompt_len,
             mrope_positions,
             rope_delta,
             axis_bits,
@@ -597,11 +902,18 @@ impl PromptMultimodal {
         self.spans.is_empty()
     }
 
+    /// End position after which all prompt vision spans and MRoPE coordinates have been consumed.
+    pub fn prompt_end(&self) -> usize {
+        self.prompt_len
+            .max(self.mrope_positions.len())
+            .max(self.spans.iter().map(ImageSpan::end).max().unwrap_or(0))
+    }
+
     /// Return the `[out_hidden]` vision feature slice if `pos` falls inside an image span.
     pub fn embed_at(&self, pos: usize) -> Option<&[f32]> {
         for sp in &self.spans {
             if pos >= sp.start && pos < sp.start + sp.n_tokens {
-                let off = (pos - sp.start) * sp.out_hidden;
+                let off = sp.embed_offset + (pos - sp.start) * sp.out_hidden;
                 return Some(&sp.embeds[off..off + sp.out_hidden]);
             }
         }
@@ -678,6 +990,9 @@ impl VisionEncoder {
     }
 
     fn ensure_prepared(&mut self, c: &Checkpoint) -> Result<(), String> {
+        if self.cfg.kind == VisionKind::Pixtral {
+            return self.ensure_prepared_pixtral(c);
+        }
         let pfx = self.cfg.prefix;
         if self.patch_w_reordered.is_none() {
             let (dt, shape, raw) = c.raw_tensor(&format!("{pfx}.patch_embed.proj.weight"))?;
@@ -736,11 +1051,59 @@ impl VisionEncoder {
         Ok(())
     }
 
+    fn ensure_prepared_pixtral(&mut self, c: &Checkpoint) -> Result<(), String> {
+        if self.patch_w_reordered.is_some() {
+            return Ok(());
+        }
+        let (dt, shape, raw) = c.raw_tensor("vision_tower.patch_conv.weight")?;
+        let dt_code = vision_dtype(dt)?;
+        let eb = dtype_bytes(dt)?;
+        let out_ch = self.cfg.hidden_size;
+        let in_ch = self.cfg.in_channels;
+        let ps = self.cfg.patch_size;
+        let expected_elems = out_ch * ps * ps * in_ch;
+        if raw.len() != expected_elems * eb {
+            return Err(format!(
+                "pixtral patch_conv weight byte length {} != expected {}",
+                raw.len(),
+                expected_elems * eb
+            ));
+        }
+        let buf = if shape == [out_ch, ps, ps, in_ch] || shape == [out_ch, ps * ps * in_ch] {
+            // MLX Conv2d NHWC [O, pH, pW, C] — already matches contiguous RGB patch layout!
+            raw.to_vec()
+        } else if shape == [out_ch, in_ch, ps, ps] {
+            // PyTorch Conv2d NCHW [O, C, pH, pW] -> NHWC [O, pH, pW, C]
+            let mut re = vec![0u8; raw.len()];
+            let spatial = ps * ps;
+            for o in 0..out_ch {
+                for s in 0..spatial {
+                    for ch in 0..in_ch {
+                        let src_idx = (o * in_ch + ch) * spatial + s;
+                        let dst_idx = (o * spatial + s) * in_ch + ch;
+                        re[dst_idx * eb..(dst_idx + 1) * eb]
+                            .copy_from_slice(&raw[src_idx * eb..(src_idx + 1) * eb]);
+                    }
+                }
+            }
+            re
+        } else {
+            return Err(format!("unexpected pixtral patch_conv.weight shape: {shape:?}"));
+        };
+        self.patch_w_reordered = Some((buf, dt_code));
+        Ok(())
+    }
+
     /// Encode raw image bytes (PNG/JPEG/WebP/HEIC/etc.) into LLM-space vision embeddings.
     /// Hits the bounded LRU cache immediately on repeated images (0 ms).
     pub fn encode_bytes(&mut self, c: &Checkpoint, raw_bytes: &[u8]) -> Result<EncodedImage, String> {
         let hash = fnv1a_64(raw_bytes);
-        let key = (hash, self.cfg.max_pixels);
+        let cache_cap_key = if self.cfg.kind == VisionKind::Pixtral {
+            self.cfg.max_edge
+        } else {
+            self.cfg.max_pixels
+        };
+        let key = (hash, cache_cap_key);
         if let Some(pos) = self.cache.iter().position(|(k, _)| *k == key) {
             let item = self.cache.remove(pos).unwrap();
             let ret = item.1.clone();
@@ -748,15 +1111,18 @@ impl VisionEncoder {
             return Ok(ret);
         }
 
-        // 1. Query source dimensions and compute Qwen smart_resize target size
+        // 1. Query source dimensions and compute target size for the active vision architecture.
         let (_, src_w, src_h) = decode_and_resize_rgb(raw_bytes, 0, 0)?;
-        let (target_h, target_w) = smart_resize(
-            src_h,
-            src_w,
-            self.cfg.factor(),
-            self.cfg.min_pixels,
-            self.cfg.max_pixels,
-        )?;
+        let (target_h, target_w) = match self.cfg.kind {
+            VisionKind::Qwen3Vl => smart_resize(
+                src_h,
+                src_w,
+                self.cfg.factor(),
+                self.cfg.min_pixels,
+                self.cfg.max_pixels,
+            )?,
+            VisionKind::Pixtral => pixtral_resize(src_h, src_w, self.cfg.max_edge, self.cfg.factor())?,
+        };
         let (rgb, _, _) = decode_and_resize_rgb(raw_bytes, target_w, target_h)?;
         let encoded = self.encode_rgb(c, &rgb, target_w, target_h, hash)?;
 
@@ -776,6 +1142,9 @@ impl VisionEncoder {
         height: u32,
         hash: u64,
     ) -> Result<EncodedImage, String> {
+        if self.cfg.kind == VisionKind::Pixtral {
+            return self.encode_rgb_pixtral(c, rgb, width, height, hash);
+        }
         let factor = self.cfg.factor();
         if width == 0 || height == 0 || !width.is_multiple_of(factor) || !height.is_multiple_of(factor) {
             return Err(format!("resized image {width}x{height} not divisible by factor {factor}"));
@@ -1000,6 +1369,192 @@ impl VisionEncoder {
             embeds: Arc::new(out_embeds),
         })
     }
+
+    fn encode_rgb_pixtral(
+        &mut self,
+        c: &Checkpoint,
+        rgb: &[u8],
+        width: u32,
+        height: u32,
+        hash: u64,
+    ) -> Result<EncodedImage, String> {
+        let factor = self.cfg.factor();
+        if width == 0 || height == 0 || !width.is_multiple_of(factor) || !height.is_multiple_of(factor) {
+            return Err(format!("resized image {width}x{height} not divisible by factor {factor}"));
+        }
+        if rgb.len() != (width as usize) * (height as usize) * 3 {
+            return Err("RGB buffer size mismatch".into());
+        }
+        self.ensure_prepared_pixtral(c)?;
+
+        let ps = self.cfg.patch_size;
+        let ms = self.cfg.spatial_merge_size;
+        let grid_h = (height as usize) / ps;
+        let grid_w = (width as usize) / ps;
+        let merged_h = grid_h / ms;
+        let merged_w = grid_w / ms;
+        let seq_len = grid_h * grid_w;
+        let patch_dim = ps * ps * self.cfg.in_channels;
+        let w_usize = width as usize;
+
+        // 1. Patchify in merge-block order (mh, mw, mr, mc), each patch NHWC [pH, pW, C=3].
+        let mut patches = vec![0.0f32; seq_len * patch_dim];
+        let inv_std = [
+            1.0 / (255.0 * self.cfg.image_std[0]),
+            1.0 / (255.0 * self.cfg.image_std[1]),
+            1.0 / (255.0 * self.cfg.image_std[2]),
+        ];
+        let bias = [
+            -self.cfg.image_mean[0] / self.cfg.image_std[0],
+            -self.cfg.image_mean[1] / self.cfg.image_std[1],
+            -self.cfg.image_mean[2] / self.cfg.image_std[2],
+        ];
+        let mut tok_idx = 0usize;
+        for mh in 0..merged_h {
+            for mw in 0..merged_w {
+                for mr in 0..ms {
+                    for mc in 0..ms {
+                        let ph = mh * ms + mr;
+                        let pw = mw * ms + mc;
+                        let dst = &mut patches[tok_idx * patch_dim..(tok_idx + 1) * patch_dim];
+                        let mut off = 0usize;
+                        for py in 0..ps {
+                            let row_base = ((ph * ps + py) * w_usize + pw * ps) * 3;
+                            for px in 0..ps {
+                                let p = row_base + px * 3;
+                                dst[off] = (rgb[p] as f32) * inv_std[0] + bias[0];
+                                dst[off + 1] = (rgb[p + 1] as f32) * inv_std[1] + bias[1];
+                                dst[off + 2] = (rgb[p + 2] as f32) * inv_std[2] + bias[2];
+                                off += 3;
+                            }
+                        }
+                        tok_idx += 1;
+                    }
+                }
+            }
+        }
+
+        // 2. Pixtral 2D axial rotary frequencies in merge-block order.
+        let freqs = pixtral_2d_freqs(grid_h, grid_w, ms, self.cfg.head_dim, self.cfg.rope_theta);
+
+        // 3. Bind checkpoint weights and execute single-CB Metal Pixtral ViT + PatchMerger.
+        let empty_tensor = VisionTensor {
+            ptr: std::ptr::null(),
+            bytes: 0,
+            dtype: 0,
+            pad: 0,
+        };
+        let tensor = |name: &str| -> Result<VisionTensor, String> {
+            let (dt, _, raw) = c.raw_tensor(name)?;
+            Ok(VisionTensor {
+                ptr: raw.as_ptr(),
+                bytes: raw.len(),
+                dtype: vision_dtype(dt)?,
+                pad: 0,
+            })
+        };
+        let opt_tensor = |name: &str| -> Result<VisionTensor, String> {
+            if c.has(name) { tensor(name) } else { Ok(empty_tensor) }
+        };
+
+        let (pw_buf, pw_dt) = self.patch_w_reordered.as_ref().unwrap();
+        let patch_w = VisionTensor {
+            ptr: pw_buf.as_ptr(),
+            bytes: pw_buf.len(),
+            dtype: *pw_dt,
+            pad: 0,
+        };
+        let ln_pre_w = tensor("vision_tower.ln_pre.weight")?;
+        let mut blocks = Vec::with_capacity(self.cfg.depth);
+        for l in 0..self.cfg.depth {
+            let pfx = format!("vision_tower.transformer.layers.{l}");
+            blocks.push(PixtralBlockDesc {
+                attn_norm_w: tensor(&format!("{pfx}.attention_norm.weight"))?,
+                q_w: tensor(&format!("{pfx}.attention.q_proj.weight"))?,
+                k_w: tensor(&format!("{pfx}.attention.k_proj.weight"))?,
+                v_w: tensor(&format!("{pfx}.attention.v_proj.weight"))?,
+                o_w: tensor(&format!("{pfx}.attention.o_proj.weight"))?,
+                ffn_norm_w: tensor(&format!("{pfx}.ffn_norm.weight"))?,
+                gate_w: tensor(&format!("{pfx}.feed_forward.gate_proj.weight"))?,
+                up_w: tensor(&format!("{pfx}.feed_forward.up_proj.weight"))?,
+                down_w: tensor(&format!("{pfx}.feed_forward.down_proj.weight"))?,
+            });
+        }
+        let proj_norm_w = if self.cfg.add_pre_mm_projector_layer_norm {
+            tensor("multi_modal_projector.norm.weight")?
+        } else {
+            empty_tensor
+        };
+        let merge_w = tensor("multi_modal_projector.patch_merger.merging_layer.weight")?;
+        let lin1_w = tensor("multi_modal_projector.linear_1.weight")?;
+        let lin2_w = tensor("multi_modal_projector.linear_2.weight")?;
+        let lin1_b = if self.cfg.adapter_bias {
+            opt_tensor("multi_modal_projector.linear_1.bias")?
+        } else {
+            empty_tensor
+        };
+        let lin2_b = if self.cfg.adapter_bias {
+            opt_tensor("multi_modal_projector.linear_2.bias")?
+        } else {
+            empty_tensor
+        };
+
+        let cu_seqlens = [0u32, seq_len as u32];
+        let desc = PixtralEncodeDesc {
+            seq_len: seq_len as u32,
+            patch_dim: patch_dim as u32,
+            hidden: self.cfg.hidden_size as u32,
+            intermediate: self.cfg.intermediate_size as u32,
+            heads: self.cfg.num_heads as u32,
+            head_dim: self.cfg.head_dim as u32,
+            merge_size: self.cfg.spatial_merge_size as u32,
+            out_hidden: self.cfg.out_hidden_size as u32,
+            depth: self.cfg.depth as u32,
+            num_segs: 1,
+            eps: self.cfg.rms_norm_eps,
+            has_pre_norm: u32::from(self.cfg.add_pre_mm_projector_layer_norm),
+            proj_gelu_tanh: u32::from(self.cfg.proj_gelu_tanh),
+            pad: 0,
+            patches: patches.as_ptr(),
+            freqs: freqs.as_ptr(),
+            cu_seqlens: cu_seqlens.as_ptr(),
+            patch_w,
+            ln_pre_w,
+            blocks: blocks.as_ptr(),
+            proj_norm_w,
+            merge_w,
+            lin1_w,
+            lin1_b,
+            lin2_w,
+            lin2_b,
+        };
+
+        let n_tokens = merged_h * merged_w;
+        let mut out_embeds = vec![0.0f32; n_tokens * self.cfg.out_hidden_size];
+        let mut err = [0u8; 4096];
+        let ok = unsafe {
+            emlx_pixtral_encode(
+                VISION_SHADER.as_ptr().cast(),
+                &desc,
+                out_embeds.as_mut_ptr(),
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        };
+        if !ok {
+            return Err(c_error(&err));
+        }
+        if !crate::linear::all_finite(&out_embeds) {
+            return Err("non-finite pixtral vision encoder output".into());
+        }
+        Ok(EncodedImage {
+            hash,
+            grid_thw: [1, grid_h as u32, grid_w as u32],
+            n_tokens,
+            out_hidden: self.cfg.out_hidden_size,
+            embeds: Arc::new(out_embeds),
+        })
+    }
 }
 
 /// Read an image file from disk and return raw bytes.
@@ -1029,6 +1584,7 @@ mod tests {
             grid_thw: [1, 8, 8], // merged 4x4 = 16 tokens
             n_tokens: 16,
             out_hidden: 4,
+            embed_offset: 0,
             hash: 42,
             embeds: Arc::new(vec![0.0; 64]),
         };
@@ -1279,5 +1835,272 @@ mod tests {
 
         let max_err = gpu_out.iter().zip(&cpu_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(max_err < 1e-2, "Metal ViT max_err={max_err} too high vs FP32 reference");
+    }
+
+    #[test]
+    fn pixtral_resize_and_2d_rope_match_spec() {
+        assert_eq!(pixtral_resize(1540, 1540, 1540, 28).unwrap(), (1540, 1540));
+        assert_eq!(pixtral_resize(3080, 1540, 1540, 28).unwrap(), (1540, 784));
+        assert_eq!(pixtral_resize(500, 300, 1540, 28).unwrap(), (504, 308));
+        assert_eq!(pixtral_resize(10, 10, 1540, 28).unwrap(), (28, 28));
+
+        // Pixtral 2D RoPE: head_dim=16 -> half_d=8, qtr_d=4.
+        // Height uses theta^(4k/16) = theta^(k/4), width uses theta^((4k+2)/16).
+        let freqs = pixtral_2d_freqs(4, 4, 2, 16, 10000.0);
+        assert_eq!(freqs.len(), 16 * 8);
+        // Token 0 is (r=0, c=0) -> all zeros.
+        assert!(freqs[0..8].iter().all(|&v| v == 0.0));
+        // Token 3 is (mr=1, mc=1) -> (r=1, c=1).
+        let t3 = &freqs[3 * 8..4 * 8];
+        assert!((t3[0] - 1.0).abs() < 1e-6);
+        assert!((t3[1] - 1.0 / 10000.0_f32.powf(4.0 / 16.0)).abs() < 1e-6);
+        assert!((t3[4] - 1.0 / 10000.0_f32.powf(2.0 / 16.0)).abs() < 1e-6);
+        assert!((t3[5] - 1.0 / 10000.0_f32.powf(6.0 / 16.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn prompt_multimodal_1d_embeds_and_prompt_end_work() {
+        let shared = Arc::new(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]); // 4 tokens x hidden=2
+        let row0 = ImageSpan {
+            start: 2,
+            grid_thw: [1, 2, 4],
+            n_tokens: 2,
+            out_hidden: 2,
+            embed_offset: 0,
+            hash: 99,
+            embeds: Arc::clone(&shared),
+        };
+        let row1 = ImageSpan {
+            start: 5, // pos 4 is [IMG_BREAK]
+            grid_thw: [1, 2, 4],
+            n_tokens: 2,
+            out_hidden: 2,
+            embed_offset: 4,
+            hash: 99,
+            embeds: Arc::clone(&shared),
+        };
+        let mm = PromptMultimodal::build_1d(10, vec![row1, row0]);
+        assert!(!mm.is_empty());
+        assert_eq!(mm.prompt_end(), 10);
+        assert!(!mm.chunk_needs_mrope(0, 10));
+        assert_eq!(mm.embed_at(1), None);
+        assert_eq!(mm.embed_at(2), Some(&[1.0, 2.0][..]));
+        assert_eq!(mm.embed_at(3), Some(&[3.0, 4.0][..]));
+        assert_eq!(mm.embed_at(4), None); // [IMG_BREAK]
+        assert_eq!(mm.embed_at(5), Some(&[5.0, 6.0][..]));
+        assert_eq!(mm.embed_at(6), Some(&[7.0, 8.0][..]));
+        assert_eq!(mm.embed_at(7), None); // [IMG_END]
+    }
+
+    #[test]
+    fn metal_pixtral_vit_and_patch_merger_match_cpu_reference() {
+        // Synthetic 1-layer Pixtral ViT + channel-first Mistral3PatchMerger parity test.
+        let seq_len = 16usize; // 4x4 patch grid, merge=2 -> 4 output tokens
+        let patch_dim = 48usize; // e.g. 4x4x3
+        let hidden = 64usize;
+        let inter = 128usize;
+        let heads = 4usize;
+        let head_dim = hidden / heads; // 16
+        let merge_size = 2usize;
+        let merge_sq = merge_size * merge_size;
+        let merge_dim = hidden * merge_sq;
+        let out_hidden = 48usize;
+        let out_toks = seq_len / merge_sq;
+        let eps = 1e-5f32;
+
+        let mut seed = 0x9e37_79b9_u64;
+        let mut rand_vec = |n: usize, scale: f32| -> Vec<f32> {
+            (0..n).map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32) - 0.5;
+                u * scale
+            }).collect()
+        };
+
+        let patches = rand_vec(seq_len * patch_dim, 0.8);
+        let freqs = pixtral_2d_freqs(4, 4, merge_size, head_dim, 10000.0);
+        let patch_w = rand_vec(hidden * patch_dim, 0.2);
+        let ln_pre_w = rand_vec(hidden, 0.2).into_iter().map(|v| 1.0 + v).collect::<Vec<_>>();
+        let an_w = rand_vec(hidden, 0.2).into_iter().map(|v| 1.0 + v).collect::<Vec<_>>();
+        let q_w = rand_vec(hidden * hidden, 0.15);
+        let k_w = rand_vec(hidden * hidden, 0.15);
+        let v_w = rand_vec(hidden * hidden, 0.15);
+        let o_w = rand_vec(hidden * hidden, 0.15);
+        let fn_w = rand_vec(hidden, 0.2).into_iter().map(|v| 1.0 + v).collect::<Vec<_>>();
+        let gate_w = rand_vec(inter * hidden, 0.15);
+        let up_w = rand_vec(inter * hidden, 0.15);
+        let down_w = rand_vec(hidden * inter, 0.15);
+        let pn_w = rand_vec(hidden, 0.2).into_iter().map(|v| 1.0 + v).collect::<Vec<_>>();
+        let merge_w = rand_vec(hidden * merge_dim, 0.1);
+        let lin1_w = rand_vec(out_hidden * hidden, 0.15);
+        let lin2_w = rand_vec(out_hidden * out_hidden, 0.15);
+
+        let vt = |v: &[f32]| VisionTensor {
+            ptr: v.as_ptr().cast(),
+            bytes: std::mem::size_of_val(v),
+            dtype: 0,
+            pad: 0,
+        };
+        let empty_t = VisionTensor { ptr: std::ptr::null(), bytes: 0, dtype: 0, pad: 0 };
+        let blk = PixtralBlockDesc {
+            attn_norm_w: vt(&an_w),
+            q_w: vt(&q_w),
+            k_w: vt(&k_w),
+            v_w: vt(&v_w),
+            o_w: vt(&o_w),
+            ffn_norm_w: vt(&fn_w),
+            gate_w: vt(&gate_w),
+            up_w: vt(&up_w),
+            down_w: vt(&down_w),
+        };
+        let cu = [0u32, seq_len as u32];
+        let desc = PixtralEncodeDesc {
+            seq_len: seq_len as u32,
+            patch_dim: patch_dim as u32,
+            hidden: hidden as u32,
+            intermediate: inter as u32,
+            heads: heads as u32,
+            head_dim: head_dim as u32,
+            merge_size: merge_size as u32,
+            out_hidden: out_hidden as u32,
+            depth: 1,
+            num_segs: 1,
+            eps,
+            has_pre_norm: 1,
+            proj_gelu_tanh: 1,
+            pad: 0,
+            patches: patches.as_ptr(),
+            freqs: freqs.as_ptr(),
+            cu_seqlens: cu.as_ptr(),
+            patch_w: vt(&patch_w),
+            ln_pre_w: vt(&ln_pre_w),
+            blocks: &blk,
+            proj_norm_w: vt(&pn_w),
+            merge_w: vt(&merge_w),
+            lin1_w: vt(&lin1_w),
+            lin1_b: empty_t,
+            lin2_w: vt(&lin2_w),
+            lin2_b: empty_t,
+        };
+        let mut gpu_out = vec![0.0f32; out_toks * out_hidden];
+        let mut err = [0u8; 2048];
+        let ok = unsafe {
+            emlx_pixtral_encode(
+                VISION_SHADER.as_ptr().cast(),
+                &desc,
+                gpu_out.as_mut_ptr(),
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        };
+        assert!(ok, "pixtral Metal encode failed: {}", c_error(&err));
+
+        // Independent pure-Rust FP32 reference
+        let rmsnorm = |x: &[f32], rows: usize, cols: usize, w: &[f32]| -> Vec<f32> {
+            let mut y = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                let xr = &x[r * cols..(r + 1) * cols];
+                let mean_sq = xr.iter().map(|v| v * v).sum::<f32>() / cols as f32;
+                let inv = 1.0 / (mean_sq + eps).sqrt();
+                for c in 0..cols {
+                    y[r * cols + c] = xr[c] * inv * w[c];
+                }
+            }
+            y
+        };
+        let mm = |x: &[f32], m: usize, k: usize, w: &[f32], n: usize| -> Vec<f32> {
+            let mut y = vec![0.0f32; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let mut s = 0.0f32;
+                    for kk in 0..k {
+                        s += x[r * k + kk] * w[c * k + kk];
+                    }
+                    y[r * n + c] = s;
+                }
+            }
+            y
+        };
+
+        let mut h = rmsnorm(&mm(&patches, seq_len, patch_dim, &patch_w, hidden), seq_len, hidden, &ln_pre_w);
+        let xn = rmsnorm(&h, seq_len, hidden, &an_w);
+        let mut q = mm(&xn, seq_len, hidden, &q_w, hidden);
+        let mut k = mm(&xn, seq_len, hidden, &k_w, hidden);
+        let v = mm(&xn, seq_len, hidden, &v_w, hidden);
+        let half_d = head_dim / 2;
+        for t in 0..seq_len {
+            for hd in 0..heads {
+                for d in 0..half_d {
+                    let ang = freqs[t * half_d + d];
+                    let (cs, sn) = (ang.cos(), ang.sin());
+                    let i0 = t * hidden + hd * head_dim + d;
+                    let i1 = i0 + half_d;
+                    let (q0, q1) = (q[i0], q[i1]);
+                    q[i0] = q0 * cs - q1 * sn;
+                    q[i1] = q1 * cs + q0 * sn;
+                    let (k0, k1) = (k[i0], k[i1]);
+                    k[i0] = k0 * cs - k1 * sn;
+                    k[i1] = k1 * cs + k0 * sn;
+                }
+            }
+        }
+        let mut attn = vec![0.0f32; seq_len * hidden];
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        for t in 0..seq_len {
+            for hd in 0..heads {
+                let mut scores = vec![0.0f32; seq_len];
+                let mut mx = f32::NEG_INFINITY;
+                for s in 0..seq_len {
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim {
+                        dot += q[t * hidden + hd * head_dim + d] * k[s * hidden + hd * head_dim + d];
+                    }
+                    scores[s] = dot * scale;
+                    mx = mx.max(scores[s]);
+                }
+                let mut denom = 0.0f32;
+                for sc in &mut scores { *sc = (*sc - mx).exp(); denom += *sc; }
+                for d in 0..head_dim {
+                    let mut acc = 0.0f32;
+                    for s in 0..seq_len {
+                        acc += (scores[s] / denom) * v[s * hidden + hd * head_dim + d];
+                    }
+                    attn[t * hidden + hd * head_dim + d] = acc;
+                }
+            }
+        }
+        let proj = mm(&attn, seq_len, hidden, &o_w, hidden);
+        for (a, b) in h.iter_mut().zip(&proj) { *a += *b; }
+
+        let xn2 = rmsnorm(&h, seq_len, hidden, &fn_w);
+        let mut g = mm(&xn2, seq_len, hidden, &gate_w, inter);
+        let u = mm(&xn2, seq_len, hidden, &up_w, inter);
+        for (gv, uv) in g.iter_mut().zip(&u) {
+            let silu = *gv / (1.0 + (-*gv).exp());
+            *gv = silu * *uv;
+        }
+        let down = mm(&g, seq_len, inter, &down_w, hidden);
+        for (a, b) in h.iter_mut().zip(&down) { *a += *b; }
+
+        // Mistral3MultiModalProjector: RMSNorm -> channel-first F.unfold -> merging_layer -> linear_1 (gelu_tanh) -> linear_2
+        let pn = rmsnorm(&h, seq_len, hidden, &pn_w);
+        let mut unfolded = vec![0.0f32; out_toks * merge_dim];
+        for tok in 0..out_toks {
+            for d in 0..hidden {
+                for s in 0..merge_sq {
+                    unfolded[tok * merge_dim + d * merge_sq + s] = pn[(tok * merge_sq + s) * hidden + d];
+                }
+            }
+        }
+        let merged = mm(&unfolded, out_toks, merge_dim, &merge_w, hidden);
+        let mut l1 = mm(&merged, out_toks, hidden, &lin1_w, out_hidden);
+        for val in &mut l1 {
+            let inner = 0.7978845608_f32 * (*val + 0.044715 * (*val) * (*val) * (*val));
+            *val = 0.5 * (*val) * (1.0 + inner.tanh());
+        }
+        let cpu_out = mm(&l1, out_toks, out_hidden, &lin2_w, out_hidden);
+
+        let max_err = gpu_out.iter().zip(&cpu_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err < 1e-2, "Metal Pixtral ViT max_err={max_err} too high vs FP32 reference");
     }
 }

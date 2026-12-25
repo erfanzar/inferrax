@@ -435,7 +435,7 @@ impl Decoder<'_> {
         let end = self.begin_chunk(tokens)?;
         let start = end - tokens.len();
         if let State::Mistral5(s) = &mut self.state {
-            let (hidden, pre_tok) = s.forward_chunk(self.checkpoint, tokens, start, emit_greedy)?;
+            let (hidden, pre_tok) = s.forward_chunk(self.checkpoint, tokens, start, emit_greedy, self.multimodal.as_deref())?;
             return Ok((end, hidden, Vec::new(), pre_tok));
         }
         if let State::Qwen35(s) = &mut self.state {
@@ -547,7 +547,7 @@ impl Decoder<'_> {
     pub(crate) fn finish_advance(&mut self, end: usize) {
         self.position = Some(end);
         if let Some(mm) = &self.multimodal {
-            if end >= mm.mrope_positions.len() {
+            if end >= mm.prompt_end() {
                 self.multimodal = None;
             }
         }
