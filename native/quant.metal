@@ -1861,13 +1861,13 @@ inline void quant_hybrid_load_tile(device const uchar *W, device const uchar *S_
             dst4[3] = quant_decode_u4_u16(pk.w) * sc + bi;
         } else {
             uint G = K >> 6;
-            device const uchar4 *src4 = reinterpret_cast<device const uchar4 *>(W + ulong(row_g) * K + k + chunk * 16);
+            uint4 raw = *reinterpret_cast<device const uint4 *>(W + ulong(row_g) * K + uint(k) + chunk * 16u);
             half sc = half(reinterpret_cast<device const bfloat *>(S_raw)[ulong(row_g) * G + (uint(k) >> 6)]);
             half bi = half(reinterpret_cast<device const bfloat *>(B_raw)[ulong(row_g) * G + (uint(k) >> 6)]);
-            dst4[0] = half4(src4[0]) * sc + bi;
-            dst4[1] = half4(src4[1]) * sc + bi;
-            dst4[2] = half4(src4[2]) * sc + bi;
-            dst4[3] = half4(src4[3]) * sc + bi;
+            dst4[0] = half4(as_type<uchar4>(raw.x)) * sc + bi;
+            dst4[1] = half4(as_type<uchar4>(raw.y)) * sc + bi;
+            dst4[2] = half4(as_type<uchar4>(raw.z)) * sc + bi;
+            dst4[3] = half4(as_type<uchar4>(raw.w)) * sc + bi;
         }
     }
 }
@@ -1966,6 +1966,180 @@ kernel void quant_nax_int8_g64_hyb_16x64(device half *A [[buffer(0)]], device co
     threadgroup half W_tg[2][64 * 64];
     quant_nax_hybrid_impl<2, 16>(A, W, S, B, C, p, W_tg, tgid, tid);
 }
+// High-occupancy BM=16, BN=32, BK=64 INT8 Affine g64 NAX (8 KiB TG mem).
+// Uses 128-byte full cache-line coalesced loads (8 threads x 16 bytes/row across k and k+64)
+// with register-prefetched next-128 DRAM loads overlapped with back-to-back NAX matmul2d ops!
+inline void quant_hybrid_load_tile_u8_32(device const uchar *W, device const uchar *S_raw, device const uchar *B_raw,
+                                         threadgroup half *W_tg, int n0, int k, uint N, uint K, uint tid) {
+    constexpr int BK = 64;
+    uint r_local = tid >> 2;  // 0..31
+    uint chunk   = tid & 3u;  // 0..3 (16 contiguous bytes)
+    uint row_g = min(uint(n0) + r_local, N - 1u);
+    uint G = K >> 6;
+    uint4 raw = *reinterpret_cast<device const uint4 *>(W + ulong(row_g) * K + uint(k) + chunk * 16u);
+    half sc = half(reinterpret_cast<device const bfloat *>(S_raw)[ulong(row_g) * G + (uint(k) >> 6)]);
+    half bi = half(reinterpret_cast<device const bfloat *>(B_raw)[ulong(row_g) * G + (uint(k) >> 6)]);
+    threadgroup half4 *dst4 = reinterpret_cast<threadgroup half4 *>(W_tg + r_local * BK + chunk * 16u);
+    dst4[0] = fma(half4(as_type<uchar4>(raw.x)), sc, bi);
+    dst4[1] = fma(half4(as_type<uchar4>(raw.y)), sc, bi);
+    dst4[2] = fma(half4(as_type<uchar4>(raw.z)), sc, bi);
+    dst4[3] = fma(half4(as_type<uchar4>(raw.w)), sc, bi);
+}
+
+#define QUANT_NAX_INT8_16X32_BODY(A, W, S, B, p, tgid, tid, W_tg, m0, n0, m_rem, n_rem, cT) \
+    constexpr int BM = 16, BN = 32, BK = 64; \
+    int K = int(p.K), N = int(p.N); \
+    int splits = max(1, int(p.splits)); \
+    int k_chunk = K / splits; \
+    int k0 = int(tgid.z) * k_chunk; \
+    int k_end = k0 + k_chunk; \
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor( \
+        BM, BN, BK, false, true, false, \
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate); \
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op; \
+    auto tA_proto = tensor<device half, dextents<int, 2>, tensor_inline>(A, dextents<int, 2>(BK, m_rem), array<int, 2>{1, K}); \
+    auto tW0 = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(W_tg[0], dextents<int, 2>(BK, BN)); \
+    auto tW1 = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(W_tg[1], dextents<int, 2>(BK, BN)); \
+    auto cT = op.template get_destination_cooperative_tensor<decltype(tA_proto), decltype(tW0), float>(); \
+    _Pragma("clang loop unroll(full)") \
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) { \
+        if (cT.is_valid_element(i)) cT[i] = 0.0f; \
+    } \
+    if ((k_chunk & 127) == 0 && k_chunk > 0) { \
+        uint r0 = tid >> 3; \
+        uint r1 = r0 + 16u; \
+        uint ch = tid & 7u; \
+        uint buf_half = ch >> 2; \
+        uint sub = ch & 3u; \
+        uint row_g0 = min(uint(n0) + r0, p.N - 1u); \
+        uint row_g1 = min(uint(n0) + r1, p.N - 1u); \
+        ulong G = ulong(p.K) >> 6; \
+        device const uchar *w_row0 = W + ulong(row_g0) * p.K; \
+        device const uchar *w_row1 = W + ulong(row_g1) * p.K; \
+        device const bfloat *s_row0 = reinterpret_cast<device const bfloat *>(S) + ulong(row_g0) * G; \
+        device const bfloat *b_row0 = reinterpret_cast<device const bfloat *>(B) + ulong(row_g0) * G; \
+        device const bfloat *s_row1 = reinterpret_cast<device const bfloat *>(S) + ulong(row_g1) * G; \
+        device const bfloat *b_row1 = reinterpret_cast<device const bfloat *>(B) + ulong(row_g1) * G; \
+        threadgroup half4 *dst0 = reinterpret_cast<threadgroup half4 *>(W_tg[buf_half] + r0 * BK + sub * 16u); \
+        threadgroup half4 *dst1 = reinterpret_cast<threadgroup half4 *>(W_tg[buf_half] + r1 * BK + sub * 16u); \
+        uint g0 = (uint(k0) >> 6) + buf_half; \
+        uint4 raw0 = *reinterpret_cast<device const uint4 *>(w_row0 + uint(k0) + ch * 16u); \
+        uint4 raw1 = *reinterpret_cast<device const uint4 *>(w_row1 + uint(k0) + ch * 16u); \
+        half sc0 = half(s_row0[g0]), bi0 = half(b_row0[g0]); \
+        half sc1 = half(s_row1[g0]), bi1 = half(b_row1[g0]); \
+        dst0[0] = fma(half4(as_type<uchar4>(raw0.x)), sc0, bi0); \
+        dst0[1] = fma(half4(as_type<uchar4>(raw0.y)), sc0, bi0); \
+        dst0[2] = fma(half4(as_type<uchar4>(raw0.z)), sc0, bi0); \
+        dst0[3] = fma(half4(as_type<uchar4>(raw0.w)), sc0, bi0); \
+        dst1[0] = fma(half4(as_type<uchar4>(raw1.x)), sc1, bi1); \
+        dst1[1] = fma(half4(as_type<uchar4>(raw1.y)), sc1, bi1); \
+        dst1[2] = fma(half4(as_type<uchar4>(raw1.z)), sc1, bi1); \
+        dst1[3] = fma(half4(as_type<uchar4>(raw1.w)), sc1, bi1); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        for (int k = k0; k < k_end; k += 128) { \
+            int next_k = k + 128; \
+            uint4 nraw0 = uint4(0u), nraw1 = uint4(0u); \
+            half nsc0 = 0.0h, nbi0 = 0.0h, nsc1 = 0.0h, nbi1 = 0.0h; \
+            if (next_k < k_end) { \
+                uint gn = (uint(next_k) >> 6) + buf_half; \
+                nraw0 = *reinterpret_cast<device const uint4 *>(w_row0 + uint(next_k) + ch * 16u); \
+                nraw1 = *reinterpret_cast<device const uint4 *>(w_row1 + uint(next_k) + ch * 16u); \
+                nsc0 = half(s_row0[gn]); nbi0 = half(b_row0[gn]); \
+                nsc1 = half(s_row1[gn]); nbi1 = half(b_row1[gn]); \
+            } \
+            auto tA0 = tensor<device half, dextents<int, 2>, tensor_inline>( \
+                A + ulong(m0) * K + k, dextents<int, 2>(BK, m_rem), array<int, 2>{1, K}); \
+            auto tA1 = tensor<device half, dextents<int, 2>, tensor_inline>( \
+                A + ulong(m0) * K + (k + BK), dextents<int, 2>(BK, m_rem), array<int, 2>{1, K}); \
+            op.run(tA0, tW0, cT); \
+            op.run(tA1, tW1, cT); \
+            if (next_k < k_end) { \
+                threadgroup_barrier(mem_flags::mem_threadgroup); \
+                dst0[0] = fma(half4(as_type<uchar4>(nraw0.x)), nsc0, nbi0); \
+                dst0[1] = fma(half4(as_type<uchar4>(nraw0.y)), nsc0, nbi0); \
+                dst0[2] = fma(half4(as_type<uchar4>(nraw0.z)), nsc0, nbi0); \
+                dst0[3] = fma(half4(as_type<uchar4>(nraw0.w)), nsc0, nbi0); \
+                dst1[0] = fma(half4(as_type<uchar4>(nraw1.x)), nsc1, nbi1); \
+                dst1[1] = fma(half4(as_type<uchar4>(nraw1.y)), nsc1, nbi1); \
+                dst1[2] = fma(half4(as_type<uchar4>(nraw1.z)), nsc1, nbi1); \
+                dst1[3] = fma(half4(as_type<uchar4>(nraw1.w)), nsc1, nbi1); \
+                threadgroup_barrier(mem_flags::mem_threadgroup); \
+            } \
+        } \
+    } else { \
+        quant_hybrid_load_tile_u8_32(W, S, B, W_tg[0], n0, k0, p.N, p.K, tid); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        int buf = 0; \
+        for (int k = k0; k < k_end; k += BK) { \
+            auto tA = tensor<device half, dextents<int, 2>, tensor_inline>( \
+                A + ulong(m0) * K + k, dextents<int, 2>(BK, m_rem), array<int, 2>{1, K}); \
+            if (buf == 0) op.run(tA, tW0, cT); \
+            else          op.run(tA, tW1, cT); \
+            int next_k = k + BK; \
+            if (next_k < k_end) { \
+                quant_hybrid_load_tile_u8_32(W, S, B, W_tg[buf ^ 1], n0, next_k, p.N, p.K, tid); \
+                threadgroup_barrier(mem_flags::mem_threadgroup); \
+                buf ^= 1; \
+            } \
+        } \
+    }
+
+kernel void quant_nax_int8_g64_hyb_16x32(device half *A [[buffer(0)]], device const uchar *W [[buffer(1)]],
+                                         device const uchar *S [[buffer(2)]], device const uchar *B [[buffer(3)]],
+                                         device float *C [[buffer(4)]], constant QuantMatParams &p [[buffer(5)]],
+                                         uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half W_tg[2][32 * 64];
+    int m0 = int(tgid.y) * 16, n0 = int(tgid.x) * 32;
+    int m_rem = min(16, int(p.M) - m0), n_rem = min(32, int(p.N) - n0);
+    if (m_rem <= 0 || n_rem <= 0) return;
+    QUANT_NAX_INT8_16X32_BODY(A, W, S, B, p, tgid, tid, W_tg, m0, n0, m_rem, n_rem, cT);
+    device float *dst = C + ulong(tgid.z) * p.M * N;
+    auto tC = tensor<device float, dextents<int, 2>, tensor_inline>(
+        dst + ulong(m0) * N + n0, dextents<int, 2>(n_rem, m_rem), array<int, 2>{1, N});
+    cT.store(tC);
+}
+
+// Fused stop-aware INT8 g64 NAX lm_head + greedy tile argmax:
+// skips the 6.3 MiB off_logits DRAM round-trip, GPU barrier, and m5_greedy_tiles dispatch!
+kernel void quant_nax_int8_g64_hyb_16x32_greedy(device half *A [[buffer(0)]], device const uchar *W [[buffer(1)]],
+                                                device const uchar *S [[buffer(2)]], device const uchar *B [[buffer(3)]],
+                                                device uint2 *winners [[buffer(4)]], constant QuantMatParams &p [[buffer(5)]],
+                                                device const uint *stop [[buffer(6)]],
+                                                uint3 tgid [[threadgroup_position_in_grid]],
+                                                uint3 grid [[threadgroups_per_grid]],
+                                                uint tid [[thread_index_in_threadgroup]]) {
+    if (*stop) return;
+    threadgroup half W_tg[2][32 * 64];
+    int m0 = int(tgid.y) * 16, n0 = int(tgid.x) * 32;
+    int m_rem = min(16, int(p.M) - m0), n_rem = min(32, int(p.N) - n0);
+    if (m_rem <= 0 || n_rem <= 0) return;
+    QUANT_NAX_INT8_16X32_BODY(A, W, S, B, p, tgid, tid, W_tg, m0, n0, m_rem, n_rem, cT);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float *C_tg = reinterpret_cast<threadgroup float *>(W_tg);
+    auto tC_tg = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(
+        C_tg, dextents<int, 2>(n_rem, m_rem), array<int, 2>{1, 32});
+    cT.store(tC_tg);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+    uint id = uint(n0) + lane;
+    bool valid_col = (int(lane) < n_rem);
+    for (uint r = sg; r < uint(m_rem); r += 4u) {
+        uint key = 0u;
+        if (valid_col) {
+            uint bits = as_type<uint>(C_tg[r * 32u + lane]);
+            uint absbits = bits & 0x7fffffffu;
+            key = absbits >= 0x7f800000u ? 0xffffffffu :
+                  (bits > 0x80000000u ? ~bits : (absbits | 0x80000000u));
+        }
+        uint peak = simd_max(key);
+        uint winner = simd_min((valid_col && key == peak) ? id : p.N);
+        if (lane == 0u) {
+            winners[ulong(m0 + int(r)) * grid.x + tgid.x] = uint2(peak, winner);
+        }
+    }
+}
+#undef QUANT_NAX_INT8_16X32_BODY
 kernel void quant_nax_int8_g64_hyb_64x64(device half *A [[buffer(0)]], device const uchar *W [[buffer(1)]],
                                          device const uchar *S [[buffer(2)]], device const uchar *B [[buffer(3)]],
                                          device float *C [[buffer(4)]], constant QuantMatParams &p [[buffer(5)]],

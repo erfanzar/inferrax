@@ -72,6 +72,44 @@ typedef struct {
 static ProfBucket gProfBuckets[17];
 static bool gProfAtexitRegistered = false;
 
+enum { ProfMtpMax = 8 };
+typedef struct {
+    const char *name;
+    uint32_t calls;
+    uint32_t misses;
+    uint64_t tokens;
+    double sum_wall_ms;
+    double best_wall_ms;
+} ProfMtpBucket;
+static ProfMtpBucket gProfMtp[ProfMtpMax];
+static uint32_t gProfMtpCount = 0;
+
+static void prof_ensure_atexit(void);
+
+static void prof_record_mtp(const char *name, double wall_ms, uint64_t tokens, bool missed) {
+    if (!emlx_profile_mode()) return;
+    prof_ensure_atexit();
+    ProfMtpBucket *b = NULL;
+    for (uint32_t i = 0; i < gProfMtpCount; ++i) {
+        if (gProfMtp[i].name == name) { b = &gProfMtp[i]; break; }
+    }
+    if (!b && gProfMtpCount < ProfMtpMax) {
+        b = &gProfMtp[gProfMtpCount++];
+        b->name = name;
+        b->calls = 0;
+        b->misses = 0;
+        b->tokens = 0;
+        b->sum_wall_ms = 0.0;
+        b->best_wall_ms = 1e9;
+    }
+    if (!b) return;
+    b->calls += 1;
+    if (missed) b->misses += 1;
+    b->tokens += tokens;
+    b->sum_wall_ms += wall_ms;
+    if (wall_ms < b->best_wall_ms) b->best_wall_ms = wall_ms;
+}
+
 static void prof_print_summary(void) {
     for (size_t c = 1; c <= 16; ++c) {
         ProfBucket *b = &gProfBuckets[c];
@@ -105,6 +143,15 @@ static void prof_print_summary(void) {
             fprintf(stderr, "  %-14s %5s | %7.3fms %5.1f%% %7s | %7.3fms\n",
                     "SUM(active)", "", b->best_active_ms,
                     b->best_gpu_ms > 0.0 ? 100.0 * b->best_active_ms / b->best_gpu_ms : 0.0, "", sum_min);
+        }
+    }
+    if (gProfMtpCount > 0) {
+        fprintf(stderr, "\n=== [EMLX_PROFILE MTP SUMMARY] ===\n");
+        for (uint32_t i = 0; i < gProfMtpCount; ++i) {
+            ProfMtpBucket *b = &gProfMtp[i];
+            fprintf(stderr, "  %-20s calls=%4u misses=%3u toks=%5llu total=%8.2fms avg=%6.3fms best=%6.3fms\n",
+                    b->name, b->calls, b->misses, (unsigned long long)b->tokens,
+                    b->sum_wall_ms, b->sum_wall_ms / (double)b->calls, b->best_wall_ms);
         }
     }
 }

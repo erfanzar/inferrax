@@ -741,7 +741,8 @@ impl ExpertCache {
     pub(crate) fn touch_selected_2(&mut self, names: &[String; 2], ids: &[u32]) -> Result<(), String> {
         let fast = names.each_ref().map(|name| self.ready_slots.get(name).map(|b| &**b));
         let mut seen = [0u64; 8];
-        let mut slots = Vec::with_capacity(ids.len().min(64));
+        let mut slots = [[0usize; 2]; MAX_RESIDENT_EXPERTS];
+        let mut n_slots = 0usize;
         if let [Some(p0), Some(p1)] = fast {
             for &id in ids {
                 let id = id as usize;
@@ -754,7 +755,8 @@ impl ExpertCache {
                 if s0 == u32::MAX || s1 == u32::MAX {
                     return Err("missing resident expert plane".into());
                 }
-                slots.push([s0 as usize, s1 as usize]);
+                slots[n_slots] = [s0 as usize, s1 as usize];
+                n_slots += 1;
             }
         } else {
             let planes = names.each_ref().map(|name| self.index.get(name));
@@ -772,10 +774,11 @@ impl ExpertCache {
                         return Err("unpublished resident expert plane".into());
                     }
                 }
-                slots.push(pair);
+                slots[n_slots] = pair;
+                n_slots += 1;
             }
         }
-        for [s0, s1] in slots {
+        for &[s0, s1] in &slots[..n_slots] {
             self.touch(s0);
             self.touch(s1);
         }

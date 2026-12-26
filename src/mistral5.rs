@@ -30,6 +30,7 @@ fn m5_prefill_min_tokens() -> usize {
     })
 }
 
+#[derive(Clone)]
 struct Config {
     hidden: usize,
     streams: usize,
@@ -272,6 +273,89 @@ impl Mistral5 {
         true
     }
 
+    /// Deep-clone this live Mistral 5 GPU decoder's recurrent, KV, indexer, and MTP state
+    /// into an independent decoder in a single Metal blit command buffer.
+    pub(crate) fn clone_live(&self, c: &Checkpoint, pos: usize) -> Option<Self> {
+        let Engine::Gpu(src_gpu) = &self.engine else { return None };
+        if pos == 0 || src_gpu.pending_gdp_restore.is_some() {
+            return None;
+        }
+        let gpu_lin = c.gpu().ok()?;
+
+        enum CloneTarget {
+            LayerState(usize),
+            LayerIdxK(usize),
+            MtpKv,
+            MtpIdxK,
+        }
+
+        let mut srcs: Vec<*mut c_void> = Vec::with_capacity(src_gpu.layers.len() + 10);
+        let mut targets: Vec<CloneTarget> = Vec::with_capacity(src_gpu.layers.len() + 10);
+
+        for (l, layer) in src_gpu.layers.iter().enumerate() {
+            if layer.state_buf.is_null() {
+                return None;
+            }
+            srcs.push(layer.state_buf);
+            targets.push(CloneTarget::LayerState(l));
+            if layer.attn_kind != 0 && layer.has_indexer {
+                if layer.idx_k_buf.is_null() {
+                    return None;
+                }
+                srcs.push(layer.idx_k_buf);
+                targets.push(CloneTarget::LayerIdxK(l));
+            }
+        }
+
+        let mtp_state = src_gpu.mtp.as_ref().map(|m| {
+            if !m.kv_buf.is_null() {
+                srcs.push(m.kv_buf);
+                targets.push(CloneTarget::MtpKv);
+            }
+            if !m.idx_k_buf.is_null() {
+                srcs.push(m.idx_k_buf);
+                targets.push(CloneTarget::MtpIdxK);
+            }
+            (
+                m.active,
+                m.committed_pos,
+                m.last_target_h.clone(),
+                m.pending_tokens.clone(),
+                m.pending_hiddens.clone(),
+            )
+        });
+
+        let mut dst = Self::new(c).ok()?;
+        let Engine::Gpu(dst_gpu) = &mut dst.engine else { return None };
+        let cloned_bufs = gpu_lin.clone_buffers_raw(&srcs)?;
+        for (target, buf_ptr) in targets.into_iter().zip(cloned_bufs) {
+            match target {
+                CloneTarget::LayerState(l) => dst_gpu.layers[l].state_buf = buf_ptr,
+                CloneTarget::LayerIdxK(l) => dst_gpu.layers[l].idx_k_buf = buf_ptr,
+                CloneTarget::MtpKv => {
+                    if let Some(m) = &mut dst_gpu.mtp {
+                        m.kv_buf = buf_ptr;
+                    }
+                }
+                CloneTarget::MtpIdxK => {
+                    if let Some(m) = &mut dst_gpu.mtp {
+                        m.idx_k_buf = buf_ptr;
+                    }
+                }
+            }
+        }
+        if let (Some(dst_mtp), Some((active, committed_pos, last_target_h, pending_tokens, pending_hiddens))) =
+            (&mut dst_gpu.mtp, mtp_state)
+        {
+            dst_mtp.active = active;
+            dst_mtp.committed_pos = committed_pos;
+            dst_mtp.last_target_h = last_target_h;
+            dst_mtp.pending_tokens = pending_tokens;
+            dst_mtp.pending_hiddens = pending_hiddens;
+        }
+        Some(dst)
+    }
+
     pub(crate) fn has_mtp(&self) -> bool {
         match &self.engine {
             Engine::Gpu(gpu) => gpu.mtp.is_some(),
@@ -299,6 +383,76 @@ impl Mistral5 {
         }
     }
 
+    pub(crate) fn propose_mtp_batch(
+        c: &Checkpoint,
+        rows: &mut [(&mut Self, u32, usize)],
+    ) -> Vec<Result<Vec<u32>, String>> {
+        if rows.len() <= 1 || std::env::var_os("EMLX_M5_NO_MTP_CHAIN").is_some() {
+            return rows.iter_mut().map(|(m, anchor, cap)| m.propose_mtp(c, *anchor, *cap)).collect();
+        }
+        let cfg = rows[0].0.cfg.clone();
+        let mmap_embed = match c.q8_affine_mmap_ptrs("language_model.model.embed_tokens") {
+            Ok(Some((ptrs, vocab, cols))) if cols == cfg.hidden => Some((ptrs, vocab)),
+            Ok(_) => None,
+            Err(e) => return (0..rows.len()).map(|_| Err(e.clone())).collect(),
+        };
+        let Some((embed_ptrs, embed_vocab)) = mmap_embed else {
+            return rows.iter_mut().map(|(m, anchor, cap)| m.propose_mtp(c, *anchor, *cap)).collect();
+        };
+        let mut results = Vec::with_capacity(rows.len());
+        let mut rem = rows;
+        while !rem.is_empty() {
+            // Prepare each candidate sequence's pending tokens and pack up to 8 sequences
+            // whose combined step-0 tokens fit within M5_BATCH_TOKENS (16).
+            let mut take = 0usize;
+            let mut tok_sum = 0usize;
+            for (m, _, cap) in rem.iter() {
+                if *cap == 0 || *cap > 8 {
+                    break;
+                }
+                let Engine::Gpu(gpu) = &m.engine else { break };
+                let Some(mtp) = gpu.mtp.as_ref() else { break };
+                if !mtp.active || mtp.last_target_h.is_none() {
+                    break;
+                }
+                let est = (mtp.pending_tokens.len() + 1).min(4);
+                if take > 0 && (take >= 8 || tok_sum + est > M5_BATCH_TOKENS) {
+                    break;
+                }
+                take += 1;
+                tok_sum += est;
+            }
+            if take <= 1 {
+                let (first, rest) = rem.split_first_mut().unwrap();
+                results.push(first.0.propose_mtp(c, first.1, first.2));
+                rem = rest;
+                continue;
+            }
+            let (chunk, rest) = rem.split_at_mut(take);
+            let mut gpus: Vec<(&mut GpuMistral5, u32, usize)> = chunk
+                .iter_mut()
+                .map(|(m, anchor, cap)| {
+                    let Engine::Gpu(gpu) = &mut m.engine else { unreachable!() };
+                    (gpu.as_mut(), *anchor, *cap)
+                })
+                .collect();
+            match GpuMistral5::propose_mtp_batch(c, &cfg, &mut gpus, embed_ptrs, embed_vocab) {
+                Ok(batch_drafts) => {
+                    for d in batch_drafts {
+                        results.push(Ok(d));
+                    }
+                }
+                Err(err) => {
+                    for _ in 0..take {
+                        results.push(Err(err.clone()));
+                    }
+                }
+            }
+            rem = rest;
+        }
+        results
+    }
+
     pub(crate) fn verify_greedy_mtp(
         &mut self,
         c: &Checkpoint,
@@ -309,6 +463,239 @@ impl Mistral5 {
             Engine::Gpu(gpu) => gpu.verify_greedy_mtp(c, &self.cfg, tokens, start_pos),
             Engine::Cpu(_) => Err("Mistral 5 verification requires GPU-resident execution".into()),
         }
+    }
+
+    pub(crate) fn verify_greedy_mtp_batch(
+        c: &Checkpoint,
+        rows: &mut [(&mut Self, &[u32], usize)],
+    ) -> Vec<Result<(Vec<u32>, usize), String>> {
+        let mut results = Vec::with_capacity(rows.len());
+        let mut rem = rows;
+        while !rem.is_empty() {
+            // Pack up to 8 GPU sequences with total tokens <= M5_BATCH_TOKENS (16).
+            let mut take = 0usize;
+            let mut tok_sum = 0usize;
+            for (m, toks, _) in rem.iter() {
+                let Engine::Gpu(gpu) = &m.engine else { break };
+                if toks.len() < 2 || toks.len() > gpu.max_tile {
+                    break;
+                }
+                if take > 0 && (take >= 8 || tok_sum + toks.len() > M5_BATCH_TOKENS) {
+                    break;
+                }
+                tok_sum += toks.len();
+                take += 1;
+            }
+            if take <= 1 {
+                let (head, tail) = rem.split_at_mut(1);
+                let (m, toks, start_pos) = &mut head[0];
+                results.push(m.verify_greedy_mtp(c, toks, *start_pos));
+                rem = tail;
+                continue;
+            }
+            let (batch, tail) = rem.split_at_mut(take);
+            rem = tail;
+            let cfg = batch[0].0.cfg.clone();
+            let hidden = cfg.hidden;
+            let mut gpu_rows: Vec<(&mut GpuMistral5, &[u32], usize)> =
+                Vec::with_capacity(batch.len());
+            for (m, toks, start_pos) in batch.iter_mut() {
+                let Engine::Gpu(gpu) = &mut m.engine else { unreachable!() };
+                gpu_rows.push((gpu, *toks, *start_pos));
+            }
+            match GpuMistral5::forward_batch_ext(c, &cfg, &mut gpu_rows, true, true, true) {
+                Ok((final_buf, greedy_ids, true)) => {
+                    let mut tok_off = 0usize;
+                    for (gpu, toks, _) in gpu_rows {
+                        let count = toks.len();
+                        let seq_greedy = &greedy_ids[tok_off..tok_off + count];
+                        let accepted = seq_greedy
+                            .iter()
+                            .zip(&toks[1..])
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        let keep = accepted + 1;
+                        let ids = seq_greedy[..keep].to_vec();
+                        if keep < count {
+                            gpu.pending_gdp_restore = Some(keep);
+                        }
+                        if let Some(mtp) = &mut gpu.mtp {
+                            if mtp.active {
+                                if let Some(prev_h) = mtp.last_target_h.take() {
+                                    mtp.pending_tokens.push(toks[0]);
+                                    mtp.pending_hiddens.extend_from_slice(&prev_h);
+                                }
+                                for i in 1..keep {
+                                    let h_off = (tok_off + i - 1) * hidden;
+                                    mtp.pending_tokens.push(toks[i]);
+                                    mtp.pending_hiddens.extend_from_slice(&final_buf[h_off..h_off + hidden]);
+                                }
+                                let last_off = (tok_off + keep - 1) * hidden;
+                                mtp.last_target_h = Some(final_buf[last_off..last_off + hidden].to_vec());
+                            }
+                        }
+                        tok_off += count;
+                        results.push(Ok((ids, 0)));
+                    }
+                }
+                _ => {
+                    // Bad speculative suffix in one or more sequences: restore each sequence's
+                    // pre-window GDP snapshot 0 and retry individually so healthy peers are unaffected.
+                    for (gpu, toks, start_pos) in gpu_rows {
+                        let all_snapped = gpu.layers.iter()
+                            .filter(|l| l.attn_kind == 0)
+                            .all(|l| !l.snap_buf.is_null() && !l.state_buf.is_null());
+                        if all_snapped {
+                            gpu.pending_gdp_restore = Some(0);
+                            results.push(gpu.verify_greedy_mtp(c, &cfg, toks, start_pos));
+                        } else {
+                            results.push(Err("Mistral 5 batched verification failed before GDP snapshot".into()));
+                        }
+                    }
+                }
+            }
+        }
+        results
+    }
+
+    pub(crate) fn forward_chunks_batch(
+        c: &Checkpoint,
+        rows: &mut [(&mut Self, &[u32], usize, bool)],
+    ) -> Vec<Result<(Vec<f32>, Option<u32>), String>> {
+        let mut results = Vec::with_capacity(rows.len());
+        let prefill_min = m5_prefill_min_tokens();
+        let mut rem = rows;
+        while !rem.is_empty() {
+            // Batch multiple concurrent prompt prefills through Metal 4.1 NAX `try_prefill_batch`
+            // so shared weights + routed MoE experts are read ONCE across all concurrent prompts!
+            if prefill_min > 0 && rem.len() >= 2 {
+                let mut pf_take = 0usize;
+                let mut pf_toks = 0usize;
+                let mut any_long = false;
+                for (m, toks, _, _) in rem.iter() {
+                    let Engine::Gpu(gpu) = &m.engine else { break };
+                    if toks.is_empty() || gpu.pending_gdp_restore.is_some() {
+                        break;
+                    }
+                    if pf_take > 0 && (pf_take >= 8 || pf_toks + toks.len() > M5_PREFILL_OUTER_MAX) {
+                        break;
+                    }
+                    if toks.len() >= prefill_min {
+                        any_long = true;
+                    }
+                    pf_toks += toks.len();
+                    pf_take += 1;
+                }
+                if pf_take >= 2 && any_long && pf_toks >= prefill_min {
+                    let pf_res = {
+                        let pf_batch = &mut rem[..pf_take];
+                        let cfg = pf_batch[0].0.cfg.clone();
+                        let mut gpu_rows: Vec<(&mut GpuMistral5, &[u32], usize)> =
+                            Vec::with_capacity(pf_batch.len());
+                        for (m, toks, start_pos, _) in pf_batch.iter_mut() {
+                            let Engine::Gpu(gpu) = &mut m.engine else { unreachable!() };
+                            gpu_rows.push((gpu, *toks, *start_pos));
+                        }
+                        GpuMistral5::try_prefill_batch(c, &cfg, &mut gpu_rows)
+                    };
+                    match pf_res {
+                        Ok(Some(outs)) => {
+                            for h in outs {
+                                results.push(Ok((h, None)));
+                            }
+                            rem = &mut rem[pf_take..];
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            for _ in 0..pf_take {
+                                results.push(Err(e.clone()));
+                            }
+                            rem = &mut rem[pf_take..];
+                            continue;
+                        }
+                    }
+                }
+            }
+            // Pack short GPU chunks (decode tokens or short prompt tiles) up to 8 seqs / 16 tokens;
+            // long prompts run solo so they hit Metal 4.1 NAX `try_prefill`.
+            let mut take = 0usize;
+            let mut tok_sum = 0usize;
+            for (m, toks, _, _) in rem.iter() {
+                let Engine::Gpu(gpu) = &m.engine else { break };
+                if toks.is_empty()
+                    || toks.len() > gpu.max_tile
+                    || (prefill_min > 0 && toks.len() >= prefill_min)
+                {
+                    break;
+                }
+                if take > 0 && (take >= 8 || tok_sum + toks.len() > M5_BATCH_TOKENS) {
+                    break;
+                }
+                tok_sum += toks.len();
+                take += 1;
+            }
+            if take <= 1 {
+                let (head, tail) = rem.split_at_mut(1);
+                let (m, toks, start_pos, emit_greedy) = &mut head[0];
+                results.push(m.forward_chunk(c, toks, *start_pos, *emit_greedy));
+                rem = tail;
+                continue;
+            }
+            let (batch, tail) = rem.split_at_mut(take);
+            rem = tail;
+            let cfg = batch[0].0.cfg.clone();
+            let hidden = cfg.hidden;
+            let any_greedy = batch.iter().any(|(_, _, _, emit)| *emit);
+            let mut gpu_rows: Vec<(&mut GpuMistral5, &[u32], usize)> =
+                Vec::with_capacity(batch.len());
+            let mut emit_flags: Vec<bool> = Vec::with_capacity(batch.len());
+            for (m, toks, start_pos, emit) in batch.iter_mut() {
+                let Engine::Gpu(gpu) = &mut m.engine else { unreachable!() };
+                gpu_rows.push((gpu, *toks, *start_pos));
+                emit_flags.push(*emit);
+            }
+            match GpuMistral5::forward_batch_ext(c, &cfg, &mut gpu_rows, true, any_greedy, false) {
+                Ok((final_buf, greedy_ids, greedy_ok)) => {
+                    let mut tok_off = 0usize;
+                    for ((gpu, toks, _), emit) in gpu_rows.into_iter().zip(emit_flags) {
+                        let count = toks.len();
+                        let mtp_active = gpu.mtp.as_ref().is_some_and(|m| m.active);
+                        if mtp_active {
+                            if let Some(mtp) = &mut gpu.mtp {
+                                if let Some(prev_h) = mtp.last_target_h.take() {
+                                    mtp.pending_tokens.push(toks[0]);
+                                    mtp.pending_hiddens.extend_from_slice(&prev_h);
+                                }
+                                for i in 0..count - 1 {
+                                    let h_off = (tok_off + i) * hidden;
+                                    mtp.pending_tokens.push(toks[i + 1]);
+                                    mtp.pending_hiddens.extend_from_slice(&final_buf[h_off..h_off + hidden]);
+                                }
+                                let last_off = (tok_off + count - 1) * hidden;
+                                mtp.last_target_h = Some(final_buf[last_off..last_off + hidden].to_vec());
+                            }
+                            if let Err(e) = gpu.flush_mtp_pending(c, &cfg, M5_BATCH_TOKENS - 1) {
+                                results.push(Err(e));
+                                tok_off += count;
+                                continue;
+                            }
+                        }
+                        let last_off = (tok_off + count - 1) * hidden;
+                        let final_hidden = final_buf[last_off..last_off + hidden].to_vec();
+                        let tok = (emit && greedy_ok).then(|| greedy_ids[tok_off + count - 1]);
+                        tok_off += count;
+                        results.push(Ok((final_hidden, tok)));
+                    }
+                }
+                Err(e) => {
+                    for _ in 0..gpu_rows.len() {
+                        results.push(Err(e.clone()));
+                    }
+                }
+            }
+        }
+        results
     }
 
     pub(crate) fn context_limit(&self) -> usize {
@@ -514,6 +901,26 @@ struct M5MtpDesc {
     embed_pad: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct M5SeqSpan {
+    tok_off: u32,
+    tok_len: u32,
+    base_pos: u32,
+    record_gdp_snaps: u32,
+    restore_gdp_snap_idx: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct M5MtpSeqSpan {
+    tok_off: u32,
+    tok_len: u32,
+    base_pos: u32,
+    num_steps: u32,
+}
+
 unsafe extern "C" {
     fn emlx_pool_retain(handle: *mut c_void) -> *mut c_void;
     fn emlx_pool_recycle(pool_handle: *mut c_void, memory: *mut c_void);
@@ -524,6 +931,28 @@ unsafe extern "C" {
         layers: *const M5LayerDesc,
         start_layer: usize,
         layer_count: usize,
+        streams_io: *mut f32,
+        count: usize,
+        slabs: *const *mut c_void,
+        slab_count: usize,
+        layer_status_out: *mut u32,
+        layer_ids_out: *mut u32,
+        final_hidden_out: *mut f32,
+        greedy_tokens_out: *mut u32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> bool;
+    fn emlx_mistral5_forward_batch(
+        handle: *mut c_void,
+        cfg: *const M5RunConfig,
+        layers: *const M5LayerDesc,
+        start_layer: usize,
+        layer_count: usize,
+        seqs: *const M5SeqSpan,
+        seq_count: usize,
+        seq_state_bufs: *mut *mut c_void,
+        seq_idx_k_bufs: *mut *mut c_void,
+        seq_snap_bufs: *mut *mut c_void,
         streams_io: *mut f32,
         count: usize,
         slabs: *const *mut c_void,
@@ -566,6 +995,26 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> bool;
+    fn emlx_mistral5_mtp_chain_batch(
+        handle: *mut c_void,
+        m: *const M5MtpDesc,
+        seqs: *const M5MtpSeqSpan,
+        seq_count: usize,
+        seq_kv_bufs: *mut *mut c_void,
+        seq_idx_k_bufs: *mut *mut c_void,
+        emb_in: *const f32,
+        h_in: *const f32,
+        step0_count: usize,
+        max_steps: usize,
+        slabs: *const *mut c_void,
+        slab_count: usize,
+        step_status_out: *mut u32,
+        step_ids_out: *mut u32,
+        draft_tokens_out: *mut u32,
+        resume_h_out: *mut f32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> bool;
     fn emlx_m5_prefill_supported(handle: *mut c_void) -> bool;
     fn emlx_m5_prefill_begin(
         handle: *mut c_void,
@@ -579,6 +1028,20 @@ unsafe extern "C" {
         handle: *mut c_void,
         cfg: *const M5RunConfig,
         layer: *const M5LayerDesc,
+        phase: u32,
+        out_top_ids: *mut u32,
+        out_top_wts: *mut f32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> bool;
+    fn emlx_m5_prefill_layer_pre_batch(
+        handle: *mut c_void,
+        cfg: *const M5RunConfig,
+        layer: *const M5LayerDesc,
+        seqs: *const M5SeqSpan,
+        seq_count: usize,
+        seq_state_bufs: *mut *mut c_void,
+        seq_idx_k_bufs: *mut *mut c_void,
         phase: u32,
         out_top_ids: *mut u32,
         out_top_wts: *mut f32,
@@ -645,6 +1108,36 @@ struct M5ExpertTable {
     table_buf: Packed,
 }
 
+#[derive(Clone, Copy)]
+struct M5LayerProjs {
+    attn_in: NativeProjection,
+    attn_beta: NativeProjection,
+    attn_o: NativeProjection,
+    idx_wq_b: NativeProjection,
+    idx_wk: NativeProjection,
+    idx_wproj: NativeProjection,
+    ffn_w1: NativeProjection,
+    ffn_w2: NativeProjection,
+    moe_gate: NativeProjection,
+    moe_down: NativeProjection,
+    moe_up: NativeProjection,
+}
+
+#[derive(Clone, Copy)]
+struct M5MtpProjs {
+    eagle_linear: NativeProjection,
+    qkv_proj: NativeProjection,
+    o_proj: NativeProjection,
+    idx_wq_b: NativeProjection,
+    idx_wk: NativeProjection,
+    idx_wproj: NativeProjection,
+    moe_gate: NativeProjection,
+    moe_down: NativeProjection,
+    moe_up: NativeProjection,
+    shared_w1: NativeProjection,
+    shared_w2: NativeProjection,
+}
+
 struct GpuLayer {
     attn_kind: u32,
     ffn_kind: u32,
@@ -684,6 +1177,7 @@ struct GpuLayer {
     moe_gate_id: Option<(usize, String)>,
     moe_down_id: Option<(usize, String)>,
     moe_up_id: Option<(usize, String)>,
+    cached_projs: Option<M5LayerProjs>,
     experts: Option<M5ExpertTable>,
 }
 
@@ -715,6 +1209,7 @@ struct GpuMtp {
     moe_up_id: (usize, String),
     shared_w1_id: (usize, String),
     shared_w2_id: (usize, String),
+    cached_projs: Option<M5MtpProjs>,
     experts: M5ExpertTable,
     active: bool,
     committed_pos: usize,
@@ -737,6 +1232,7 @@ struct GpuMistral5 {
     readout_norm_off: u32,
     embed_id: usize,
     lm_head_id: Option<usize>,
+    cached_lm_head: Option<Option<NativeProjection>>,
     dense_inter: usize,
     moe_inter: usize,
     expert_bits: u32,
@@ -883,6 +1379,7 @@ impl GpuMtp {
             moe_up_id,
             shared_w1_id,
             shared_w2_id,
+            cached_projs: None,
             experts: M5ExpertTable {
                 switch_names: [w1_name, w2_name],
                 plane_bytes: pb1,
@@ -1122,6 +1619,7 @@ impl GpuMistral5 {
                 idx_wq_b_id, idx_wk_id, idx_wproj_id,
                 ffn_w1_id, ffn_w2_id,
                 moe_gate_id, moe_down_id, moe_up_id,
+                cached_projs: None,
                 experts,
             });
         }
@@ -1154,6 +1652,7 @@ impl GpuMistral5 {
             readout_norm_off,
             embed_id,
             lm_head_id,
+            cached_lm_head: None,
             dense_inter,
             moe_inter,
             expert_bits: expert_bits_seen.unwrap_or(3),
@@ -1272,43 +1771,53 @@ impl GpuMistral5 {
 
     fn build_layer_desc(&mut self, c: &Checkpoint, l: usize) -> Result<M5LayerDesc, String> {
         let layer = &mut self.layers[l];
-        let attn_in = NativeProjection::matrix(&c.projection_matrix_by_id(layer.attn_in_id.0, &layer.attn_in_id.1)?)?;
-        let attn_beta = match &layer.attn_beta_id {
-            Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-            None => NativeProjection::zeroed(),
-        };
-        let attn_o = NativeProjection::matrix(&c.projection_matrix_by_id(layer.attn_o_id.0, &layer.attn_o_id.1)?)?;
-        let idx_wq_b = match &layer.idx_wq_b_id {
-            Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-            None => NativeProjection::zeroed(),
-        };
-        let idx_wk = match &layer.idx_wk_id {
-            Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-            None => NativeProjection::zeroed(),
-        };
-        let idx_wproj = match &layer.idx_wproj_id {
-            Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-            None => NativeProjection::zeroed(),
-        };
-        let ffn_w1 = match &layer.ffn_w1_id {
-            Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-            None => NativeProjection::zeroed(),
-        };
-        let ffn_w2 = match &layer.ffn_w2_id {
-            Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-            None => NativeProjection::zeroed(),
-        };
-        let moe_gate = match &layer.moe_gate_id {
-            Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-            None => NativeProjection::zeroed(),
-        };
-        let moe_down = match &layer.moe_down_id {
-            Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-            None => NativeProjection::zeroed(),
-        };
-        let moe_up = match &layer.moe_up_id {
-            Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-            None => NativeProjection::zeroed(),
+        let projs = if let Some(cached) = layer.cached_projs {
+            cached
+        } else {
+            let attn_in = NativeProjection::matrix(&c.projection_matrix_by_id(layer.attn_in_id.0, &layer.attn_in_id.1)?)?;
+            let attn_beta = match &layer.attn_beta_id {
+                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                None => NativeProjection::zeroed(),
+            };
+            let attn_o = NativeProjection::matrix(&c.projection_matrix_by_id(layer.attn_o_id.0, &layer.attn_o_id.1)?)?;
+            let idx_wq_b = match &layer.idx_wq_b_id {
+                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                None => NativeProjection::zeroed(),
+            };
+            let idx_wk = match &layer.idx_wk_id {
+                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                None => NativeProjection::zeroed(),
+            };
+            let idx_wproj = match &layer.idx_wproj_id {
+                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                None => NativeProjection::zeroed(),
+            };
+            let ffn_w1 = match &layer.ffn_w1_id {
+                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                None => NativeProjection::zeroed(),
+            };
+            let ffn_w2 = match &layer.ffn_w2_id {
+                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                None => NativeProjection::zeroed(),
+            };
+            let moe_gate = match &layer.moe_gate_id {
+                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                None => NativeProjection::zeroed(),
+            };
+            let moe_down = match &layer.moe_down_id {
+                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                None => NativeProjection::zeroed(),
+            };
+            let moe_up = match &layer.moe_up_id {
+                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                None => NativeProjection::zeroed(),
+            };
+            let p = M5LayerProjs {
+                attn_in, attn_beta, attn_o, idx_wq_b, idx_wk, idx_wproj,
+                ffn_w1, ffn_w2, moe_gate, moe_down, moe_up,
+            };
+            layer.cached_projs = Some(p);
+            p
         };
         let tbl_ptr = layer.experts.as_ref().map_or(ptr::null_mut(), |e| e.table_buf.handle.as_ptr());
         Ok(M5LayerDesc {
@@ -1340,17 +1849,17 @@ impl GpuMistral5 {
             ffn_write_off: layer.ffn_write_off,
             ffn_ret_off: layer.ffn_ret_off,
             post_norm_off: layer.post_norm_off,
-            attn_in_proj: attn_in,
-            attn_beta_proj: attn_beta,
-            attn_o_proj: attn_o,
-            idx_wq_b,
-            idx_wk,
-            idx_wproj,
-            ffn_w1,
-            ffn_w2,
-            moe_gate,
-            moe_down,
-            moe_up,
+            attn_in_proj: projs.attn_in,
+            attn_beta_proj: projs.attn_beta,
+            attn_o_proj: projs.attn_o,
+            idx_wq_b: projs.idx_wq_b,
+            idx_wk: projs.idx_wk,
+            idx_wproj: projs.idx_wproj,
+            ffn_w1: projs.ffn_w1,
+            ffn_w2: projs.ffn_w2,
+            moe_gate: projs.moe_gate,
+            moe_down: projs.moe_down,
+            moe_up: projs.moe_up,
             expert_table_buf: tbl_ptr,
         })
     }
@@ -1937,6 +2446,448 @@ impl GpuMistral5 {
         Ok(Some((last_hidden, last_greedy)))
     }
 
+    fn try_prefill_batch(
+        c: &Checkpoint,
+        cfg: &Config,
+        rows: &mut [(&mut GpuMistral5, &[u32], usize)],
+    ) -> Result<Option<Vec<Vec<f32>>>, String> {
+        let seq_count = rows.len();
+        let min_tok = m5_prefill_min_tokens();
+        let p: usize = rows.iter().map(|(_, toks, _)| toks.len()).sum();
+        if min_tok == 0
+            || seq_count < 2
+            || seq_count > 8
+            || p < min_tok
+            || p > M5_PREFILL_OUTER_MAX
+            || cfg.hidden % 64 != 0
+            || cfg.latent % 64 != 0
+            || rows[0].0.moe_inter % 64 != 0
+            || rows[0].0.dense_inter % 64 != 0
+            || cfg.experts > MAX_RESIDENT_EXPERTS
+            || cfg.top_k > 16
+            || rows.iter().any(|(g, toks, _)| toks.is_empty() || g.pending_gdp_restore.is_some())
+        {
+            return Ok(None);
+        }
+        let gpu = match c.gpu() {
+            Ok(g) if unsafe { emlx_m5_prefill_supported(g.handle_ptr()) } => g,
+            _ => return Ok(None),
+        };
+        let Some(cache_budget) = c.prefill_expert_budget() else {
+            return Ok(None);
+        };
+
+        let hidden = cfg.hidden;
+        let n_layers = rows[0].0.layers.len();
+        let embed_id = rows[0].0.embed_id;
+        let expert_bits = rows[0].0.expert_bits;
+        let idx_heads = rows[0].0.idx_heads;
+        let idx_dim = rows[0].0.idx_dim;
+        let moe_inter = rows[0].0.moe_inter;
+        let dense_inter = rows[0].0.dense_inter;
+        let readout_aux_ptr = rows[0].0.readout_aux.handle.as_ptr();
+        let readout_logit_off = rows[0].0.readout_logit_off;
+        let readout_norm_off = rows[0].0.readout_norm_off;
+
+        let mut streams_host = Vec::with_capacity(p * 3 * hidden);
+        let mut emb_row = Vec::with_capacity(hidden);
+        let mut spans = Vec::with_capacity(seq_count);
+        let mut tok_off = 0usize;
+        for (_, toks, start_pos) in rows.iter() {
+            spans.push(M5SeqSpan {
+                tok_off: tok_off as u32,
+                tok_len: toks.len() as u32,
+                base_pos: *start_pos as u32,
+                record_gdp_snaps: 0,
+                restore_gdp_snap_idx: 0,
+                pad: 0,
+            });
+            for &tok in toks.iter() {
+                emb_row.clear();
+                let n = c.row_into_by_id(embed_id, "language_model.model.embed_tokens", tok as usize, &mut emb_row)?;
+                if n != hidden {
+                    return Err(format!("embed_tokens: expected {hidden}, got {n}"));
+                }
+                for _ in 0..3 {
+                    streams_host.extend_from_slice(&emb_row);
+                }
+            }
+            tok_off += toks.len();
+        }
+
+        let run_cfg = M5RunConfig {
+            hidden: hidden as u32,
+            expert_bits,
+            eps: cfg.eps,
+            max_forget: cfg.max_forget,
+            clamp_scale: cfg.clamp,
+            routed_scale: cfg.scale,
+            heads: cfg.heads as u32,
+            dim: cfg.dim as u32,
+            idx_heads: idx_heads as u32,
+            idx_dim: idx_dim as u32,
+            idx_topk: cfg.index_topk as u32,
+            idx_eps: cfg.idx_eps,
+            linear_heads: cfg.linear_heads as u32,
+            dk: cfg.dk as u32,
+            dv: cfg.dv as u32,
+            steps: cfg.steps as u32,
+            kernel_size: cfg.kernel as u32,
+            channels: cfg.channels() as u32,
+            experts: cfg.experts as u32,
+            top_k: cfg.top_k as u32,
+            latent: cfg.latent as u32,
+            moe_inter: moe_inter as u32,
+            dense_inter: dense_inter as u32,
+            base_pos: 0,
+            kv_fp16: u32::from(c.kv_fp16()),
+            readout_aux_buf: readout_aux_ptr,
+            readout_logit_off,
+            readout_norm_off,
+            lm_head: NativeProjection::zeroed(),
+            do_readout: 1,
+            do_greedy: 0,
+            greedy_last_only: 0,
+            record_gdp_snaps: 0,
+            restore_gdp_snap_idx: 0,
+        };
+
+        let mut error = [0u8; 4096];
+        let ok = unsafe {
+            emlx_m5_prefill_begin(
+                gpu.handle_ptr(),
+                &run_cfg,
+                streams_host.as_ptr(),
+                p,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if !ok {
+            return Err(metal_error(&error));
+        }
+
+        let mut top_ids = Vec::new();
+        let mut top_wts = Vec::new();
+        let mut buckets: Vec<Vec<(u32, u32, f32)>> = vec![Vec::new(); cfg.experts];
+        let mut state_ptrs = vec![ptr::null_mut(); seq_count];
+        let mut idx_k_ptrs = vec![ptr::null_mut(); seq_count];
+
+        for l in 0..n_layers {
+            let ffn_kind = rows[0].0.layers[l].ffn_kind;
+            let desc = rows[0].0.build_layer_desc(c, l)?;
+            for s in 0..seq_count {
+                state_ptrs[s] = rows[s].0.layers[l].state_buf;
+                idx_k_ptrs[s] = rows[s].0.layers[l].idx_k_buf;
+            }
+            if ffn_kind != 2 {
+                let ok = unsafe {
+                    emlx_m5_prefill_layer_pre_batch(
+                        gpu.handle_ptr(),
+                        &run_cfg,
+                        &desc,
+                        spans.as_ptr(),
+                        seq_count,
+                        state_ptrs.as_mut_ptr(),
+                        idx_k_ptrs.as_mut_ptr(),
+                        0,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        error.as_mut_ptr().cast(),
+                        error.len(),
+                    )
+                };
+                for s in 0..seq_count {
+                    rows[s].0.layers[l].state_buf = state_ptrs[s];
+                    rows[s].0.layers[l].idx_k_buf = idx_k_ptrs[s];
+                }
+                if !ok {
+                    return Err(metal_error(&error));
+                }
+                continue;
+            }
+
+            top_ids.resize(p * cfg.top_k, 0);
+            top_wts.resize(p * cfg.top_k, 0.0);
+            let overlap_io = p >= 64;
+            let ok = unsafe {
+                emlx_m5_prefill_layer_pre_batch(
+                    gpu.handle_ptr(),
+                    &run_cfg,
+                    &desc,
+                    spans.as_ptr(),
+                    seq_count,
+                    state_ptrs.as_mut_ptr(),
+                    idx_k_ptrs.as_mut_ptr(),
+                    if overlap_io { 1 } else { 0 },
+                    top_ids.as_mut_ptr(),
+                    top_wts.as_mut_ptr(),
+                    error.as_mut_ptr().cast(),
+                    error.len(),
+                )
+            };
+            if !overlap_io {
+                for s in 0..seq_count {
+                    rows[s].0.layers[l].state_buf = state_ptrs[s];
+                    rows[s].0.layers[l].idx_k_buf = idx_k_ptrs[s];
+                }
+            }
+            if !ok {
+                return Err(metal_error(&error));
+            }
+
+            for b in &mut buckets {
+                b.clear();
+            }
+            for tok in 0..p {
+                for rank in 0..cfg.top_k {
+                    let eid = top_ids[tok * cfg.top_k + rank] as usize;
+                    if eid >= cfg.experts {
+                        return Err(format!("invalid Mistral 5 prefill expert id {eid} at layer {l}"));
+                    }
+                    buckets[eid].push((tok as u32, rank as u32, top_wts[tok * cfg.top_k + rank]));
+                }
+            }
+            let unique_experts: Vec<u32> = (0..cfg.experts)
+                .filter(|&e| !buckets[e].is_empty())
+                .map(|e| e as u32)
+                .collect();
+
+            let (switch_names, plane_bytes) = {
+                let et = rows[0].0.layers[l].experts.as_ref().ok_or("missing Mistral 5 MoE table")?;
+                (et.switch_names.clone(), et.plane_bytes)
+            };
+            let bytes_per_expert = 2usize * plane_bytes as usize;
+            let max_exp_per_group = ((cache_budget / 4) / bytes_per_expert).clamp(1, cfg.experts);
+
+            if overlap_io {
+                if let Some(group0) = unique_experts.chunks(max_exp_per_group).next() {
+                    c.prefetch_experts_2(&switch_names, group0, plane_bytes)?;
+                }
+                let ok = unsafe {
+                    emlx_m5_prefill_layer_pre_batch(
+                        gpu.handle_ptr(),
+                        &run_cfg,
+                        &desc,
+                        spans.as_ptr(),
+                        seq_count,
+                        state_ptrs.as_mut_ptr(),
+                        idx_k_ptrs.as_mut_ptr(),
+                        2,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        error.as_mut_ptr().cast(),
+                        error.len(),
+                    )
+                };
+                for s in 0..seq_count {
+                    rows[s].0.layers[l].state_buf = state_ptrs[s];
+                    rows[s].0.layers[l].idx_k_buf = idx_k_ptrs[s];
+                }
+                if !ok {
+                    return Err(metal_error(&error));
+                }
+            }
+
+            let layer_bytes = bytes_per_expert.saturating_mul(cfg.experts);
+            let mut group_start = 0usize;
+            let mut g_idx = 0usize;
+            while group_start < unique_experts.len() {
+                let cur_budget = c.expert_cache().map_or(cache_budget, |ec| ec.budget());
+                let use_scan = p >= 128 && cur_budget >= layer_bytes.saturating_mul(4);
+                let cur_max = ((cur_budget / 4) / bytes_per_expert).clamp(1, cfg.experts);
+                let mut group_len = (unique_experts.len() - group_start).min(cur_max);
+                let group_exps = loop {
+                    let slice = &unique_experts[group_start..group_start + group_len];
+                    let loaded = if use_scan {
+                        c.ensure_experts_resident_2_scan(&switch_names, slice, plane_bytes)?
+                    } else {
+                        c.ensure_experts_resident_2(&switch_names, slice, plane_bytes)?
+                    };
+                    if loaded {
+                        break slice;
+                    }
+                    if group_len <= 1 {
+                        return Err(format!(
+                            "Mistral 5 expert cache too small for prefill group ({} experts) at layer {l}",
+                            slice.len()
+                        ));
+                    }
+                    group_len = (group_len / 2).max(1);
+                };
+                let is_last_group = group_start + group_exps.len() >= unique_experts.len();
+                let (addrs, slabs) = {
+                    let cache = c.expert_cache().ok_or("missing expert cache")?;
+                    let slabs = cache.slab_handles().to_vec();
+                    let mut addrs = [[0u64; 2]; MAX_RESIDENT_EXPERTS];
+                    let t0 = cache.ready_addrs(&switch_names[0]).ok_or("missing w1 expert table")?;
+                    let t1 = cache.ready_addrs(&switch_names[1]).ok_or("missing w2 expert table")?;
+                    for &eid_u32 in group_exps {
+                        let id = eid_u32 as usize;
+                        let (a0, l0) = t0[id];
+                        let (a1, l1) = t1[id];
+                        if a0 == 0 || a1 == 0 || l0 != plane_bytes || l1 != plane_bytes {
+                            return Err(format!("Mistral 5 prefill expert {id} missing after load at layer {l}"));
+                        }
+                        addrs[id] = [a0, a1];
+                    }
+                    (addrs, slabs)
+                };
+
+                struct WaveBuf {
+                    tiles: Vec<PrefillMoeTile>,
+                    sorted_tok: Vec<u32>,
+                    sorted_wt: Vec<f32>,
+                    max_len: u32,
+                }
+                let mut group_tok_slots = vec![u32::MAX; p * cfg.top_k];
+                let mut wave_bufs: Vec<WaveBuf> = Vec::new();
+                let mut global_slot_base = 0u32;
+                let mut class_chunks: [Vec<(u32, usize, usize)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+                for &eid_u32 in group_exps {
+                    let items = &buckets[eid_u32 as usize];
+                    let mut start = 0usize;
+                    while start < items.len() {
+                        let len = (items.len() - start).min(64);
+                        let cls = if len <= 16 { 0 } else if len <= 32 { 1 } else { 2 };
+                        class_chunks[cls].push((eid_u32, start, len));
+                        start += len;
+                    }
+                }
+                for chunks in &class_chunks {
+                    if chunks.is_empty() { continue; }
+                    let mut cur = WaveBuf {
+                        tiles: Vec::new(),
+                        sorted_tok: Vec::new(),
+                        sorted_wt: Vec::new(),
+                        max_len: 0,
+                    };
+                    for &(eid_u32, start, len) in chunks {
+                        let chunk = &buckets[eid_u32 as usize][start..start + len];
+                        if cur.sorted_tok.len() + len > M5_PREFILL_MAX_SLOTS {
+                            global_slot_base += cur.sorted_tok.len() as u32;
+                            wave_bufs.push(cur);
+                            cur = WaveBuf {
+                                tiles: Vec::new(),
+                                sorted_tok: Vec::new(),
+                                sorted_wt: Vec::new(),
+                                max_len: 0,
+                            };
+                        }
+                        let slot_start = cur.sorted_tok.len() as u32;
+                        for &(tok, rank, wt) in chunk {
+                            let sl = cur.sorted_tok.len() as u32;
+                            cur.sorted_tok.push(tok);
+                            cur.sorted_wt.push(wt);
+                            group_tok_slots[tok as usize * cfg.top_k + rank as usize] =
+                                global_slot_base + sl;
+                        }
+                        cur.max_len = cur.max_len.max(len as u32);
+                        cur.tiles.push(PrefillMoeTile {
+                            expert_id: eid_u32,
+                            slot_start,
+                            len: len as u32,
+                            pad: 0,
+                        });
+                    }
+                    if !cur.tiles.is_empty() {
+                        global_slot_base += cur.sorted_tok.len() as u32;
+                        wave_bufs.push(cur);
+                    }
+                }
+
+                let waves: Vec<M5PrefillMoeWave> = wave_bufs
+                    .iter()
+                    .map(|wb| M5PrefillMoeWave {
+                        tiles: wb.tiles.as_ptr(),
+                        num_tiles: wb.tiles.len() as u32,
+                        total_slots: wb.sorted_tok.len() as u32,
+                        max_len: wb.max_len,
+                        pad: 0,
+                        sorted_tok: wb.sorted_tok.as_ptr(),
+                        sorted_wt: wb.sorted_wt.as_ptr(),
+                    })
+                    .collect();
+
+                let flags = (if g_idx == 0 { 1u32 } else { 0u32 })
+                    | (if is_last_group { 2u32 } else { 0u32 });
+                let flat_addrs: &[u64] = unsafe {
+                    std::slice::from_raw_parts(addrs.as_ptr().cast::<u64>(), MAX_RESIDENT_EXPERTS * 2)
+                };
+                let moe_desc = M5PrefillMoeDesc {
+                    flags,
+                    pad: 0,
+                    tok_slots: group_tok_slots.as_ptr(),
+                    expert_addrs: flat_addrs.as_ptr(),
+                    slabs: slabs.as_ptr(),
+                    slab_count: slabs.len(),
+                    waves: waves.as_ptr(),
+                    num_waves: waves.len(),
+                };
+                let ok = unsafe {
+                    emlx_m5_prefill_layer_moe(
+                        gpu.handle_ptr(),
+                        &run_cfg,
+                        &desc,
+                        &moe_desc,
+                        error.as_mut_ptr().cast(),
+                        error.len(),
+                    )
+                };
+                if !ok {
+                    return Err(metal_error(&error));
+                }
+                group_start += group_exps.len();
+                g_idx += 1;
+            }
+        }
+
+        let mut final_h_buf = vec![0.0f32; p * hidden];
+        let ok = unsafe {
+            emlx_m5_prefill_finish(
+                gpu.handle_ptr(),
+                &run_cfg,
+                true,
+                final_h_buf.as_mut_ptr(),
+                false,
+                ptr::null_mut(),
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if !ok {
+            return Err(metal_error(&error));
+        }
+
+        let mut outs = Vec::with_capacity(seq_count);
+        for (s, (seq_gpu, toks, _)) in rows.iter_mut().enumerate() {
+            let off = spans[s].tok_off as usize;
+            let len = toks.len();
+            let mtp_active = seq_gpu.mtp.as_ref().is_some_and(|m| m.active);
+            if mtp_active {
+                if let Some(mtp) = &mut seq_gpu.mtp {
+                    if let Some(prev_h) = mtp.last_target_h.take() {
+                        mtp.pending_tokens.push(toks[0]);
+                        mtp.pending_hiddens.extend_from_slice(&prev_h);
+                    }
+                    for i in 0..len - 1 {
+                        let h_off = (off + i) * hidden;
+                        mtp.pending_tokens.push(toks[i + 1]);
+                        mtp.pending_hiddens.extend_from_slice(&final_h_buf[h_off..h_off + hidden]);
+                    }
+                    let last_off = (off + len - 1) * hidden;
+                    mtp.last_target_h = Some(final_h_buf[last_off..last_off + hidden].to_vec());
+                }
+                seq_gpu.flush_mtp_pending_kv_nax(c, cfg)?;
+            }
+            let last_off = (off + len - 1) * hidden;
+            outs.push(final_h_buf[last_off..last_off + hidden].to_vec());
+        }
+
+        c.clear_prefill_eviction_backoff();
+        Ok(Some(outs))
+    }
+
     fn forward_tile(
         &mut self,
         c: &Checkpoint,
@@ -2236,6 +3187,240 @@ impl GpuMistral5 {
         Ok((greedy_out, lm_head_proj.is_some()))
     }
 
+    fn forward_batch_ext(
+        c: &Checkpoint,
+        cfg: &Config,
+        rows: &mut [(&mut GpuMistral5, &[u32], usize)],
+        do_readout: bool,
+        do_greedy: bool,
+        record_gdp_snaps: bool,
+    ) -> Result<(Vec<f32>, [u32; M5_BATCH_TOKENS], bool), String> {
+        let seq_count = rows.len();
+        if seq_count == 0 || seq_count > 8 {
+            return Err("invalid Mistral 5 batch sequence count".into());
+        }
+        let count: usize = rows.iter().map(|(_, toks, _)| toks.len()).sum();
+        if count == 0 || count > M5_BATCH_TOKENS {
+            return Err("invalid Mistral 5 batch token count".into());
+        }
+        let hidden = cfg.hidden;
+        let n_layers = rows[0].0.layers.len();
+        let embed_id = rows[0].0.embed_id;
+        let lm_head_id = rows[0].0.lm_head_id;
+        let expert_bits = rows[0].0.expert_bits;
+        let idx_heads = rows[0].0.idx_heads;
+        let idx_dim = rows[0].0.idx_dim;
+        let moe_inter = rows[0].0.moe_inter;
+        let dense_inter = rows[0].0.dense_inter;
+        let readout_aux_ptr = rows[0].0.readout_aux.handle.as_ptr();
+        let readout_logit_off = rows[0].0.readout_logit_off;
+        let readout_norm_off = rows[0].0.readout_norm_off;
+        let slots = count * cfg.top_k;
+
+        let mut streams_buf = Vec::with_capacity(count * 3 * hidden);
+        let mut emb = Vec::with_capacity(hidden);
+        let mut restore_slots = Vec::with_capacity(seq_count);
+        let mut spans = Vec::with_capacity(seq_count);
+        let mut tok_off = 0usize;
+        for (gpu, toks, base_pos) in rows.iter_mut() {
+            restore_slots.push(gpu.pending_gdp_restore.take());
+            spans.push(M5SeqSpan {
+                tok_off: tok_off as u32,
+                tok_len: toks.len() as u32,
+                base_pos: *base_pos as u32,
+                record_gdp_snaps: u32::from(record_gdp_snaps),
+                restore_gdp_snap_idx: 0,
+                pad: 0,
+            });
+            for &tok in *toks {
+                emb.clear();
+                let n = c.row_into_by_id(embed_id, "language_model.model.embed_tokens", tok as usize, &mut emb)?;
+                if n != hidden {
+                    return Err(format!("embed_tokens: expected {hidden}, got {n}"));
+                }
+                for _ in 0..3 {
+                    streams_buf.extend_from_slice(&emb);
+                }
+            }
+            tok_off += toks.len();
+        }
+
+        let mut seq_state_bufs = vec![ptr::null_mut(); seq_count * n_layers];
+        let mut seq_idx_k_bufs = vec![ptr::null_mut(); seq_count * n_layers];
+        let mut seq_snap_bufs = vec![ptr::null_mut(); seq_count * n_layers];
+        for (s, (gpu, _, _)) in rows.iter().enumerate() {
+            for l in 0..n_layers {
+                let sl = s * n_layers + l;
+                seq_state_bufs[sl] = gpu.layers[l].state_buf;
+                seq_idx_k_bufs[sl] = gpu.layers[l].idx_k_buf;
+                seq_snap_bufs[sl] = gpu.layers[l].snap_buf;
+            }
+        }
+
+        let mut status_buf = vec![0u32; n_layers];
+        let mut ids_buf = vec![0u32; n_layers * slots];
+        let mut final_buf = if do_readout { vec![0.0f32; count * hidden] } else { Vec::new() };
+        let lm_head_proj = if do_readout && do_greedy {
+            if let Some(cached) = rows[0].0.cached_lm_head {
+                cached
+            } else {
+                let resolved = if let Some(hid) = lm_head_id {
+                    let m = c.projection_matrix_by_id(hid, "language_model.lm_head")?;
+                    if m.packed.is_some() { Some(NativeProjection::matrix(&m)?) } else { None }
+                } else {
+                    None
+                };
+                rows[0].0.cached_lm_head = Some(resolved);
+                resolved
+            }
+        } else {
+            None
+        };
+        let gpu_lin = c.gpu()?;
+        let mut greedy_out = [0u32; M5_BATCH_TOKENS];
+        let mut start_layer = 0usize;
+
+        while start_layer < n_layers {
+            let slabs = rows[0].0.sync_expert_tables(c, start_layer)?;
+            let mut descs = Vec::with_capacity(n_layers);
+            for l in 0..n_layers {
+                descs.push(rows[0].0.build_layer_desc(c, l)?);
+            }
+            for s in 0..seq_count {
+                spans[s].restore_gdp_snap_idx = if start_layer == 0 {
+                    restore_slots[s].take().map_or(0, |idx| (idx + 1) as u32)
+                } else {
+                    0
+                };
+            }
+            let run_cfg = M5RunConfig {
+                hidden: hidden as u32,
+                expert_bits,
+                eps: cfg.eps,
+                max_forget: cfg.max_forget,
+                clamp_scale: cfg.clamp,
+                routed_scale: cfg.scale,
+                heads: cfg.heads as u32,
+                dim: cfg.dim as u32,
+                idx_heads: idx_heads as u32,
+                idx_dim: idx_dim as u32,
+                idx_topk: cfg.index_topk as u32,
+                idx_eps: cfg.idx_eps,
+                linear_heads: cfg.linear_heads as u32,
+                dk: cfg.dk as u32,
+                dv: cfg.dv as u32,
+                steps: cfg.steps as u32,
+                kernel_size: cfg.kernel as u32,
+                channels: cfg.channels() as u32,
+                experts: cfg.experts as u32,
+                top_k: cfg.top_k as u32,
+                latent: cfg.latent as u32,
+                moe_inter: moe_inter as u32,
+                dense_inter: dense_inter as u32,
+                base_pos: spans[0].base_pos,
+                kv_fp16: u32::from(c.kv_fp16()),
+                readout_aux_buf: readout_aux_ptr,
+                readout_logit_off,
+                readout_norm_off,
+                lm_head: lm_head_proj.unwrap_or_else(NativeProjection::zeroed),
+                do_readout: u32::from(do_readout),
+                do_greedy: u32::from(lm_head_proj.is_some()),
+                greedy_last_only: 0,
+                record_gdp_snaps: u32::from(record_gdp_snaps),
+                restore_gdp_snap_idx: 0,
+            };
+
+            let mut error = [0u8; 4096];
+            let ok = unsafe {
+                emlx_mistral5_forward_batch(
+                    gpu_lin.handle_ptr(),
+                    &run_cfg,
+                    descs.as_ptr(),
+                    start_layer,
+                    n_layers,
+                    spans.as_ptr(),
+                    seq_count,
+                    seq_state_bufs.as_mut_ptr(),
+                    seq_idx_k_bufs.as_mut_ptr(),
+                    seq_snap_bufs.as_mut_ptr(),
+                    streams_buf.as_mut_ptr(),
+                    count,
+                    slabs.as_ptr(),
+                    slabs.len(),
+                    status_buf.as_mut_ptr(),
+                    ids_buf.as_mut_ptr(),
+                    if do_readout { final_buf.as_mut_ptr() } else { ptr::null_mut() },
+                    greedy_out.as_mut_ptr(),
+                    error.as_mut_ptr().cast(),
+                    error.len(),
+                )
+            };
+            // Always publish any newly allocated/grown per-sequence state/snap pointers back to Rust
+            // before returning so buffers are never leaked and rollback snapshots remain valid on error.
+            for (s, (gpu, _, _)) in rows.iter_mut().enumerate() {
+                for l in 0..n_layers {
+                    let sl = s * n_layers + l;
+                    gpu.layers[l].state_buf = seq_state_bufs[sl];
+                    gpu.layers[l].idx_k_buf = seq_idx_k_bufs[sl];
+                    gpu.layers[l].snap_buf = seq_snap_bufs[sl];
+                }
+            }
+            if !ok {
+                return Err(metal_error(&error));
+            }
+
+            let mut miss_layer: Option<usize> = None;
+            for l in start_layer..n_layers {
+                let st = status_buf[l];
+                if (st & 4) != 0 {
+                    return Err(format!("non-finite MoE router logits at Mistral 5 layer {l}"));
+                }
+                if (st & 1) != 0 {
+                    miss_layer = Some(l);
+                    break;
+                }
+                if (st & 2) != 0 {
+                    break;
+                }
+                if let Some(et) = &rows[0].0.layers[l].experts {
+                    let ids = &ids_buf[l * slots..(l + 1) * slots];
+                    c.touch_experts_2(&et.switch_names, ids)?;
+                }
+            }
+
+            if let Some(ml) = miss_layer {
+                let et = rows[0].0.layers[ml].experts.as_ref().ok_or("miss on non-MoE layer")?;
+                let raw_ids = &ids_buf[ml * slots..(ml + 1) * slots];
+                let mut seen = [0u64; 8];
+                let mut unique = Vec::with_capacity(slots);
+                for &id in raw_ids {
+                    let idx = id as usize;
+                    if idx >= cfg.experts {
+                        return Err(format!("invalid Mistral 5 expert id {id} at layer {ml}"));
+                    }
+                    let word = &mut seen[idx >> 6];
+                    let bit = 1u64 << (idx & 63);
+                    if (*word & bit) == 0 {
+                        *word |= bit;
+                        unique.push(id);
+                    }
+                }
+                let loaded = c.ensure_experts_resident_2(&et.switch_names, &unique, et.plane_bytes)?;
+                if !loaded {
+                    return Err(format!(
+                        "Mistral 5 expert cache too small to hold {} active experts at layer {ml}",
+                        unique.len()
+                    ));
+                }
+                start_layer = ml;
+                continue;
+            }
+            break;
+        }
+
+        Ok((final_buf, greedy_out, lm_head_proj.is_some()))
+    }
+
     fn run_mtp_batch(
         &mut self,
         c: &Checkpoint,
@@ -2530,7 +3715,7 @@ impl GpuMistral5 {
         while drafts.len() < max_drafts {
             let num_steps = (max_drafts - drafts.len()).min(8);
             let step0_count = cur_toks.len();
-            let total_slots = (step0_count + num_steps - 1) * top_k;
+            let total_slots = num_steps * top_k;
             let mtp = self.mtp.as_mut().ok_or("Mistral 5 MTP unavailable")?;
 
             mtp.emb_scratch.clear();
@@ -2582,26 +3767,36 @@ impl GpuMistral5 {
                 slabs
             };
 
-            let eagle_linear = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.eagle_linear_id.0, &mtp.eagle_linear_id.1)?)?;
-            let qkv_proj = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.qkv_id.0, &mtp.qkv_id.1)?)?;
-            let o_proj = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.o_id.0, &mtp.o_id.1)?)?;
-            let idx_wq_b = match &mtp.idx_wq_b_id {
-                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-                None => NativeProjection::zeroed(),
+            let mp = if let Some(cached) = mtp.cached_projs {
+                cached
+            } else {
+                let eagle_linear = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.eagle_linear_id.0, &mtp.eagle_linear_id.1)?)?;
+                let qkv_proj = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.qkv_id.0, &mtp.qkv_id.1)?)?;
+                let o_proj = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.o_id.0, &mtp.o_id.1)?)?;
+                let idx_wq_b = match &mtp.idx_wq_b_id {
+                    Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                    None => NativeProjection::zeroed(),
+                };
+                let idx_wk = match &mtp.idx_wk_id {
+                    Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                    None => NativeProjection::zeroed(),
+                };
+                let idx_wproj = match &mtp.idx_wproj_id {
+                    Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                    None => NativeProjection::zeroed(),
+                };
+                let moe_gate = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.moe_gate_id.0, &mtp.moe_gate_id.1)?)?;
+                let moe_down = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.moe_down_id.0, &mtp.moe_down_id.1)?)?;
+                let moe_up = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.moe_up_id.0, &mtp.moe_up_id.1)?)?;
+                let shared_w1 = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.shared_w1_id.0, &mtp.shared_w1_id.1)?)?;
+                let shared_w2 = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.shared_w2_id.0, &mtp.shared_w2_id.1)?)?;
+                let p = M5MtpProjs {
+                    eagle_linear, qkv_proj, o_proj, idx_wq_b, idx_wk, idx_wproj,
+                    moe_gate, moe_down, moe_up, shared_w1, shared_w2,
+                };
+                mtp.cached_projs = Some(p);
+                p
             };
-            let idx_wk = match &mtp.idx_wk_id {
-                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-                None => NativeProjection::zeroed(),
-            };
-            let idx_wproj = match &mtp.idx_wproj_id {
-                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-                None => NativeProjection::zeroed(),
-            };
-            let moe_gate = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.moe_gate_id.0, &mtp.moe_gate_id.1)?)?;
-            let moe_down = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.moe_down_id.0, &mtp.moe_down_id.1)?)?;
-            let moe_up = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.moe_up_id.0, &mtp.moe_up_id.1)?)?;
-            let shared_w1 = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.shared_w1_id.0, &mtp.shared_w1_id.1)?)?;
-            let shared_w2 = NativeProjection::matrix(&c.projection_matrix_by_id(mtp.shared_w2_id.0, &mtp.shared_w2_id.1)?)?;
 
             let desc = M5MtpDesc {
                 hidden: hidden as u32,
@@ -2637,17 +3832,17 @@ impl GpuMistral5 {
                 idx_qnorm_b_off: mtp.idx_qnorm_b_off,
                 idx_knorm_w_off: mtp.idx_knorm_w_off,
                 idx_knorm_b_off: mtp.idx_knorm_b_off,
-                eagle_linear,
-                qkv_proj,
-                o_proj,
-                idx_wq_b,
-                idx_wk,
-                idx_wproj,
-                moe_gate,
-                moe_down,
-                moe_up,
-                shared_w1,
-                shared_w2,
+                eagle_linear: mp.eagle_linear,
+                qkv_proj: mp.qkv_proj,
+                o_proj: mp.o_proj,
+                idx_wq_b: mp.idx_wq_b,
+                idx_wk: mp.idx_wk,
+                idx_wproj: mp.idx_wproj,
+                moe_gate: mp.moe_gate,
+                moe_down: mp.moe_down,
+                moe_up: mp.moe_up,
+                shared_w1: mp.shared_w1,
+                shared_w2: mp.shared_w2,
                 lm_head: lm_head_proj,
                 expert_table_buf: mtp.experts.table_buf.handle.as_ptr(),
                 embed_w_buf: embed_ptrs[0].0,
@@ -2686,8 +3881,8 @@ impl GpuMistral5 {
             let mut missed_step: Option<(usize, usize, usize)> = None;
             for s in 0..num_steps {
                 let st = step_status[s];
-                let s_off = if s == 0 { 0 } else { (step0_count + s - 1) * top_k };
-                let s_len = if s == 0 { step0_count * top_k } else { top_k };
+                let s_off = s * top_k;
+                let s_len = top_k;
                 if (st & 4) != 0 {
                     return Err("non-finite Mistral 5 MTP router logits".into());
                 }
@@ -2749,6 +3944,355 @@ impl GpuMistral5 {
         Ok(drafts)
     }
 
+    fn propose_mtp_batch(
+        c: &Checkpoint,
+        cfg: &Config,
+        rows: &mut [(&mut Self, u32, usize)],
+        embed_ptrs: [(*mut c_void, usize); 3],
+        embed_vocab: usize,
+    ) -> Result<Vec<Vec<u32>>, String> {
+        let seq_count = rows.len();
+        if seq_count == 0 {
+            return Ok(Vec::new());
+        }
+        let hidden = cfg.hidden;
+        let top_k = cfg.top_k;
+        let gpu = c.gpu()?;
+        let empty_bytes = MAX_RESIDENT_EXPERTS * 2 * std::mem::size_of::<u64>();
+
+        // 1. Flush each sequence's excess pending prefix and collect its step-0 tokens + hiddens.
+        let mut cur_toks: Vec<Vec<u32>> = Vec::with_capacity(seq_count);
+        let mut cur_h: Vec<Vec<f32>> = Vec::with_capacity(seq_count);
+        let mut cur_base: Vec<usize> = Vec::with_capacity(seq_count);
+        let mut target_drafts: Vec<usize> = Vec::with_capacity(seq_count);
+        let mut drafts: Vec<Vec<u32>> = Vec::with_capacity(seq_count);
+        let mut committed_step0 = vec![false; seq_count];
+
+        let per_seq_cap = (M5_BATCH_TOKENS / seq_count).max(1);
+        for (seq_gpu, anchor, max_drafts) in rows.iter_mut() {
+            if seq_gpu.mtp.as_ref().is_some_and(|m| m.pending_tokens.len() >= per_seq_cap) {
+                seq_gpu.flush_mtp_pending(c, cfg, 0)?;
+            }
+            if let Some(m) = &mut seq_gpu.mtp {
+                if let Some(prev_h) = m.last_target_h.take() {
+                    m.pending_tokens.push(*anchor);
+                    m.pending_hiddens.extend_from_slice(&prev_h);
+                }
+            }
+            let step_cap = seq_gpu.max_tile.min(per_seq_cap).max(1);
+            seq_gpu.flush_mtp_pending(c, cfg, step_cap)?;
+            let m = seq_gpu.mtp.as_mut().ok_or("Mistral 5 MTP unavailable")?;
+            cur_toks.push(std::mem::take(&mut m.pending_tokens));
+            cur_h.push(std::mem::take(&mut m.pending_hiddens));
+            cur_base.push(m.committed_pos);
+            target_drafts.push(*max_drafts);
+            drafts.push(Vec::with_capacity(*max_drafts));
+        }
+
+        let embed_id = rows[0].0.embed_id;
+        let idx_heads = rows[0].0.idx_heads;
+        let idx_dim = rows[0].0.idx_dim;
+        let moe_inter = rows[0].0.moe_inter;
+        let lm_head_id = rows[0].0.lm_head_id.ok_or("Mistral 5 MTP requires packed lm_head")?;
+        let lm_head_proj = NativeProjection::matrix(
+            &c.projection_matrix_by_id(lm_head_id, "language_model.lm_head")?,
+        )?;
+
+        let mut emb_concat = Vec::new();
+        let mut h_concat = Vec::new();
+        let mut row_scratch = Vec::with_capacity(hidden);
+        let mut ids_scratch = Vec::new();
+        let mut next_tent_pos = cur_base.clone();
+
+        loop {
+            let max_steps = (0..seq_count)
+                .map(|s| target_drafts[s].saturating_sub(drafts[s].len()))
+                .max()
+                .unwrap_or(0);
+            if max_steps == 0 {
+                break;
+            }
+            // Active sequences still needing drafts in this pass (preserve original indices).
+            let active_idx: Vec<usize> = (0..seq_count)
+                .filter(|&s| drafts[s].len() < target_drafts[s])
+                .collect();
+            let active_n = active_idx.len();
+
+            // Build concatenated step-0 emb_in, h_in, and M5MtpSeqSpan table.
+            emb_concat.clear();
+            h_concat.clear();
+            let mut spans = Vec::with_capacity(active_n);
+            let mut step0_count = 0usize;
+            for &s in &active_idx {
+                let tlen = cur_toks[s].len();
+                let rem_steps = target_drafts[s] - drafts[s].len();
+                spans.push(M5MtpSeqSpan {
+                    tok_off: step0_count as u32,
+                    tok_len: tlen as u32,
+                    base_pos: cur_base[s] as u32,
+                    num_steps: rem_steps as u32,
+                });
+                for &tok in &cur_toks[s] {
+                    row_scratch.clear();
+                    let n = c.row_into_by_id(embed_id, "language_model.model.embed_tokens", tok as usize, &mut row_scratch)?;
+                    if n != hidden {
+                        return Err(format!("embed_tokens: expected {hidden}, got {n}"));
+                    }
+                    emb_concat.extend_from_slice(&row_scratch);
+                }
+                h_concat.extend_from_slice(&cur_h[s]);
+                step0_count += tlen;
+            }
+
+            let total_slots = max_steps * active_n * top_k;
+            ids_scratch.resize(total_slots, 0);
+            let mut step_status = vec![0u32; max_steps];
+            let mut draft_out = vec![0u32; active_n * max_steps];
+            let mut resume_h = vec![0.0f32; active_n * hidden];
+
+            // Sync shared MTP expert table on lead sequence (all sequences share the same switch names).
+            let (slabs, desc) = {
+                let lead = rows[active_idx[0]].0.mtp.as_mut().ok_or("Mistral 5 MTP unavailable")?;
+                let slabs = {
+                    let Some(cache) = c.slab_expert_cache() else {
+                        return Err("Mistral 5 MTP requires an active slabbed expert cache (>= 64 MiB)".into());
+                    };
+                    let cid = cache.id();
+                    let slabs = cache.slab_handles().to_vec();
+                    let cur_gen = [
+                        cache.key_generation(&lead.experts.switch_names[0]),
+                        cache.key_generation(&lead.experts.switch_names[1]),
+                    ];
+                    if lead.experts.cached_cid != cid || lead.experts.cached_gen != cur_gen {
+                        let mut addrs = [[0u64; 2]; MAX_RESIDENT_EXPERTS];
+                        if let (Some(t0), Some(t1)) = (
+                            cache.ready_addrs(&lead.experts.switch_names[0]),
+                            cache.ready_addrs(&lead.experts.switch_names[1]),
+                        ) {
+                            for id in 0..MAX_RESIDENT_EXPERTS {
+                                let (a0, l0) = t0[id];
+                                let (a1, l1) = t1[id];
+                                if a0 != 0 && a1 != 0 && l0 == lead.experts.plane_bytes && l1 == lead.experts.plane_bytes {
+                                    addrs[id] = [a0, a1];
+                                }
+                            }
+                        }
+                        let raw = unsafe {
+                            std::slice::from_raw_parts(addrs.as_ptr().cast::<u8>(), empty_bytes)
+                        };
+                        lead.experts.table_buf = gpu
+                            .pack(empty_bytes / 4, raw, None, empty_bytes + 256)
+                            .ok_or("failed to allocate Mistral 5 MTP expert table buffer")?;
+                        lead.experts.cached_cid = cid;
+                        lead.experts.cached_gen = cur_gen;
+                    }
+                    slabs
+                };
+
+                let mp = if let Some(cached) = lead.cached_projs {
+                    cached
+                } else {
+                    let eagle_linear = NativeProjection::matrix(&c.projection_matrix_by_id(lead.eagle_linear_id.0, &lead.eagle_linear_id.1)?)?;
+                    let qkv_proj = NativeProjection::matrix(&c.projection_matrix_by_id(lead.qkv_id.0, &lead.qkv_id.1)?)?;
+                    let o_proj = NativeProjection::matrix(&c.projection_matrix_by_id(lead.o_id.0, &lead.o_id.1)?)?;
+                    let idx_wq_b = match &lead.idx_wq_b_id {
+                        Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                        None => NativeProjection::zeroed(),
+                    };
+                    let idx_wk = match &lead.idx_wk_id {
+                        Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                        None => NativeProjection::zeroed(),
+                    };
+                    let idx_wproj = match &lead.idx_wproj_id {
+                        Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                        None => NativeProjection::zeroed(),
+                    };
+                    let moe_gate = NativeProjection::matrix(&c.projection_matrix_by_id(lead.moe_gate_id.0, &lead.moe_gate_id.1)?)?;
+                    let moe_down = NativeProjection::matrix(&c.projection_matrix_by_id(lead.moe_down_id.0, &lead.moe_down_id.1)?)?;
+                    let moe_up = NativeProjection::matrix(&c.projection_matrix_by_id(lead.moe_up_id.0, &lead.moe_up_id.1)?)?;
+                    let shared_w1 = NativeProjection::matrix(&c.projection_matrix_by_id(lead.shared_w1_id.0, &lead.shared_w1_id.1)?)?;
+                    let shared_w2 = NativeProjection::matrix(&c.projection_matrix_by_id(lead.shared_w2_id.0, &lead.shared_w2_id.1)?)?;
+                    let p = M5MtpProjs {
+                        eagle_linear, qkv_proj, o_proj, idx_wq_b, idx_wk, idx_wproj,
+                        moe_gate, moe_down, moe_up, shared_w1, shared_w2,
+                    };
+                    lead.cached_projs = Some(p);
+                    p
+                };
+
+                let desc = M5MtpDesc {
+                    hidden: hidden as u32,
+                    heads: cfg.heads as u32,
+                    dim: cfg.dim as u32,
+                    idx_heads: idx_heads as u32,
+                    idx_dim: idx_dim as u32,
+                    idx_topk: cfg.index_topk as u32,
+                    has_indexer: u32::from(lead.has_indexer),
+                    eps: cfg.eps,
+                    idx_eps: cfg.idx_eps,
+                    clamp_scale: cfg.clamp,
+                    routed_scale: cfg.scale,
+                    experts: cfg.experts as u32,
+                    top_k: top_k as u32,
+                    latent: cfg.latent as u32,
+                    moe_inter: moe_inter as u32,
+                    base_pos: 0,
+                    kv_fp16: u32::from(c.kv_fp16()),
+                    do_greedy: 1,
+                    aux_buf: lead.aux_buf.handle.as_ptr(),
+                    kv_buf: ptr::null_mut(),
+                    idx_k_buf: ptr::null_mut(),
+                    norm_e_off: lead.norm_e_off,
+                    norm_h_off: lead.norm_h_off,
+                    input_norm_off: lead.input_norm_off,
+                    shortcut_norm_off: lead.shortcut_norm_off,
+                    post_norm_off: lead.post_norm_off,
+                    routed_norm_off: lead.routed_norm_off,
+                    out_norm_off: lead.out_norm_off,
+                    router_bias_off: lead.router_bias_off,
+                    idx_qnorm_w_off: lead.idx_qnorm_w_off,
+                    idx_qnorm_b_off: lead.idx_qnorm_b_off,
+                    idx_knorm_w_off: lead.idx_knorm_w_off,
+                    idx_knorm_b_off: lead.idx_knorm_b_off,
+                    eagle_linear: mp.eagle_linear,
+                    qkv_proj: mp.qkv_proj,
+                    o_proj: mp.o_proj,
+                    idx_wq_b: mp.idx_wq_b,
+                    idx_wk: mp.idx_wk,
+                    idx_wproj: mp.idx_wproj,
+                    moe_gate: mp.moe_gate,
+                    moe_down: mp.moe_down,
+                    moe_up: mp.moe_up,
+                    shared_w1: mp.shared_w1,
+                    shared_w2: mp.shared_w2,
+                    lm_head: lm_head_proj,
+                    expert_table_buf: lead.experts.table_buf.handle.as_ptr(),
+                    embed_w_buf: embed_ptrs[0].0,
+                    embed_w_off: embed_ptrs[0].1,
+                    embed_s_buf: embed_ptrs[1].0,
+                    embed_s_off: embed_ptrs[1].1,
+                    embed_b_buf: embed_ptrs[2].0,
+                    embed_b_off: embed_ptrs[2].1,
+                    embed_vocab: embed_vocab as u32,
+                    embed_pad: 0,
+                };
+                (slabs, desc)
+            };
+
+            let mut seq_kv_bufs: Vec<*mut c_void> = Vec::with_capacity(active_n);
+            let mut seq_idx_k_bufs: Vec<*mut c_void> = Vec::with_capacity(active_n);
+            for &s in &active_idx {
+                let m = rows[s].0.mtp.as_ref().ok_or("Mistral 5 MTP unavailable")?;
+                seq_kv_bufs.push(m.kv_buf);
+                seq_idx_k_bufs.push(m.idx_k_buf);
+            }
+
+            let mut error = [0u8; 4096];
+            let ok = unsafe {
+                emlx_mistral5_mtp_chain_batch(
+                    gpu.handle_ptr(),
+                    &desc,
+                    spans.as_ptr(),
+                    active_n,
+                    seq_kv_bufs.as_mut_ptr(),
+                    seq_idx_k_bufs.as_mut_ptr(),
+                    emb_concat.as_ptr(),
+                    h_concat.as_ptr(),
+                    step0_count,
+                    max_steps,
+                    slabs.as_ptr(),
+                    slabs.len(),
+                    step_status.as_mut_ptr(),
+                    ids_scratch.as_mut_ptr(),
+                    draft_out.as_mut_ptr(),
+                    resume_h.as_mut_ptr(),
+                    error.as_mut_ptr().cast(),
+                    error.len(),
+                )
+            };
+            for (ai, &s) in active_idx.iter().enumerate() {
+                if let Some(m) = rows[s].0.mtp.as_mut() {
+                    m.kv_buf = seq_kv_bufs[ai];
+                    m.idx_k_buf = seq_idx_k_bufs[ai];
+                }
+            }
+            if !ok {
+                return Err(metal_error(&error));
+            }
+
+            let switch_names = rows[active_idx[0]].0.mtp.as_ref().unwrap().experts.switch_names.clone();
+            let plane_bytes = rows[active_idx[0]].0.mtp.as_ref().unwrap().experts.plane_bytes;
+            let mut missed_step: Option<(usize, usize, usize)> = None;
+            for step in 0..max_steps {
+                let st = step_status[step];
+                let s_off = step * active_n * top_k;
+                let s_len = active_n * top_k;
+                if (st & 4) != 0 {
+                    return Err("non-finite Mistral 5 batched MTP router logits".into());
+                }
+                if (st & 1) != 0 {
+                    missed_step = Some((step, s_off, s_len));
+                    break;
+                }
+                if (st & 2) != 0 {
+                    break;
+                }
+                c.touch_experts_2(&switch_names, &ids_scratch[s_off..s_off + s_len])?;
+                for (ai, &s) in active_idx.iter().enumerate() {
+                    if step < spans[ai].num_steps as usize {
+                        if !committed_step0[s] {
+                            let m = rows[s].0.mtp.as_mut().unwrap();
+                            m.committed_pos += spans[ai].tok_len as usize;
+                            committed_step0[s] = true;
+                            next_tent_pos[s] = m.committed_pos;
+                        } else {
+                            next_tent_pos[s] += 1;
+                        }
+                        drafts[s].push(draft_out[ai * max_steps + step]);
+                    }
+                }
+            }
+
+            if let Some((ms, s_off, s_len)) = missed_step {
+                let mut seen = [0u64; 8];
+                let mut unique = Vec::with_capacity(s_len);
+                for &id in &ids_scratch[s_off..s_off + s_len] {
+                    let idx = id as usize;
+                    if idx >= cfg.experts {
+                        return Err(format!("invalid Mistral 5 batched MTP expert id {id}"));
+                    }
+                    let word = &mut seen[idx >> 6];
+                    let bit = 1u64 << (idx & 63);
+                    if (*word & bit) == 0 {
+                        *word |= bit;
+                        unique.push(id);
+                    }
+                }
+                let loaded = c.ensure_mxfp4_experts_resident_2(&switch_names, &unique, plane_bytes)?;
+                if !loaded {
+                    return Err(format!(
+                        "Mistral 5 expert cache too small to hold {} batched MTP MXFP4 experts",
+                        unique.len()
+                    ));
+                }
+                if ms > 0 {
+                    for (ai, &s) in active_idx.iter().enumerate() {
+                        if drafts[s].len() < target_drafts[s] {
+                            cur_toks[s].clear();
+                            cur_toks[s].push(*drafts[s].last().ok_or("missing prior batched MTP draft token")?);
+                            cur_h[s].clear();
+                            cur_h[s].extend_from_slice(&resume_h[ai * hidden..(ai + 1) * hidden]);
+                            cur_base[s] = next_tent_pos[s];
+                        }
+                    }
+                }
+                continue;
+            }
+            break;
+        }
+        Ok(drafts)
+    }
+
     fn propose_mtp(
         &mut self,
         c: &Checkpoint,
@@ -2766,7 +4310,14 @@ impl GpuMistral5 {
         if !has_prev {
             return Ok(Vec::new());
         }
-        if self.mtp.as_ref().is_some_and(|m| m.pending_tokens.len() >= 2) {
+        let use_chain = max_drafts <= 8
+            && std::env::var_os("EMLX_M5_NO_MTP_CHAIN").is_none()
+            && matches!(
+                c.q8_affine_mmap_ptrs("language_model.model.embed_tokens")?,
+                Some((_, _, cols)) if cols == cfg.hidden
+            );
+        let flush_thresh = if use_chain { M5_BATCH_TOKENS } else { 2 };
+        if self.mtp.as_ref().is_some_and(|m| m.pending_tokens.len() >= flush_thresh) {
             self.flush_mtp_pending(c, cfg, 0)?;
         }
         if let Some(m) = &mut self.mtp {
