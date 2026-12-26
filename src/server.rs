@@ -749,7 +749,15 @@ impl ChatTokenizer {
                     boundaries.push(ids.len());
                 }
 
-                for msg in messages {
+                // Qwen3.5 keeps reasoning within the current query. A wrapped tool
+                // response continues that query even when its role is "user".
+                let last_query = messages.iter().rposition(|msg| {
+                    let text = msg.content.trim();
+                    msg.role == "user"
+                        && !(text.starts_with("<tool_response>")
+                            && text.ends_with("</tool_response>"))
+                });
+                for (index, msg) in messages.iter().enumerate() {
                     match msg.role.as_str() {
                         "system" | "developer" => {
                             ids.push(im_s);
@@ -768,7 +776,18 @@ impl ChatTokenizer {
                         "assistant" => {
                             ids.push(im_s);
                             ids.extend(self.encode_plain("assistant\n")?);
-                            if !msg.reasoning.is_empty() {
+                            let mut content = msg.content.as_str();
+                            if last_query.is_some_and(|last| index < last) {
+                                content = content.trim();
+                                if msg.reasoning.is_empty() {
+                                    content = content
+                                        .strip_prefix("<think>")
+                                        .and_then(|s| s.split_once("</think>"))
+                                        .map_or(content, |(_, answer)| {
+                                            answer.trim_start_matches('\n')
+                                        });
+                                }
+                            } else if !msg.reasoning.is_empty() {
                                 ids.push(th_s);
                                 ids.extend(&nl);
                                 ids.extend(self.encode_plain(&msg.reasoning)?);
@@ -776,8 +795,8 @@ impl ChatTokenizer {
                                 ids.push(th_e);
                                 ids.extend(&nl2);
                             }
-                            if !msg.content.is_empty() {
-                                ids.extend(self.encode_plain(&msg.content)?);
+                            if !content.is_empty() {
+                                ids.extend(self.encode_plain(content)?);
                             }
                             if !msg.tool_calls.is_empty() {
                                 ids.extend(self.encode_plain(&render_qwen_tool_calls(&msg.tool_calls))?);
@@ -7013,6 +7032,32 @@ mod tests {
 
         let (_, think_high, _) = ct.render_chat(&msgs, &[], "high", &RenderOptions::default()).unwrap();
         assert_eq!(think_high, Some("</think>"));
+
+        let mut history = parse_openai_messages(&json!({"messages": [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "world", "reasoning_content": "hello"},
+            {"role": "user", "content": "<tool_response>hello</tool_response>"}
+        ]}))
+        .unwrap();
+        let render = |turns: &[ChatMessage], effort: &str| {
+            ct.render_chat(turns, &[], effort, &RenderOptions::default())
+                .unwrap()
+                .0
+        };
+        // A tool response continues the same query, so its reasoning still belongs here.
+        let active = render(&history, "high");
+        assert_eq!(active.iter().filter(|&&id| id == 2).count(), 2);
+        history.push(msgs[0].clone());
+        let mut answer_only = history.clone();
+        answer_only[1].reasoning.clear();
+        let mut inline = answer_only.clone();
+        inline[1].content = "<think>hello</think>\n\nworld".into();
+        for effort in ["off", "high"] {
+            let expected = render(&answer_only, effort);
+            assert_eq!(render(&history, effort), expected);
+            assert_eq!(render(&inline, effort), expected);
+            assert!(expected.contains(&10), "the visible answer must survive");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
