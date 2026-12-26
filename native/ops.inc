@@ -792,6 +792,8 @@ static bool ops_encode_proj(EmlxLinear *linear, EmlxOpsState *st, id<MTLComputeC
     bool u4_g64 = (s.bits == 4u && s.group == 64u && s.format == 2u && (s.cols % 64u) == 0u);
     bool u8_g64 = (s.bits == 8u && s.group == 64u && s.format == 2u && (s.cols % 64u) == 0u);
     bool u3_g64 = (s.bits == 3u && s.group == 64u && s.format == 2u && (s.cols % 256u) == 0u);
+    bool u5_g64 = (s.bits == 5u && s.group == 64u && s.format == 2u && (s.cols % 256u) == 0u);
+    bool u6_g64 = (s.bits == 6u && s.group == 64u && s.format == 2u && (s.cols % 256u) == 0u);
     static int no_aff4_hyb = -1;
     if (no_aff4_hyb < 0) no_aff4_hyb = (getenv("EMLX_OPS_NO_AFF4_HYB") != NULL) ? 1 : 0;
     static int use_aff4_nax_opt = -1;
@@ -963,7 +965,7 @@ static bool ops_encode_proj(EmlxLinear *linear, EmlxOpsState *st, id<MTLComputeC
     [enc setBytes:&s length:sizeof(s) atIndex:3];
     [enc setBuffer:wb offset:s_off atIndex:4];
     [enc setBuffer:wb offset:b_off atIndex:5];
-    if (!u4_lanes && !u8_lanes && !u3_g64) {
+    if (!u4_lanes && !u8_lanes && !u3_g64 && !u5_g64 && !u6_g64) {
         id<MTLComputePipelineState> pso = linear->pipelines[Affine];
         [enc setComputePipelineState:pso];
         size_t threads = (job->rows > 512 && pso.maxTotalThreadsPerThreadgroup >= 128) ? 128 : SimdWidth;
@@ -987,6 +989,14 @@ static bool ops_encode_proj(EmlxLinear *linear, EmlxOpsState *st, id<MTLComputeC
             bool bpairs = (job->rows >= 512 && (job->rows % 2u) == 0u);
             pso = linear->pipelines[(bpairs ? AffineBytePairs : AffineByte) + (tile - 1)];
             row_div = bpairs ? 2 : 1;
+        } else if (u5_g64) {
+            bool q5pairs = (job->rows >= 256 && (job->rows % 2u) == 0u);
+            pso = linear->pipelines[(q5pairs ? Affine5BitPairs : Affine5Bit) + (tile - 1)];
+            row_div = q5pairs ? 2 : 1;
+        } else if (u6_g64) {
+            bool q6pairs = (job->rows >= 256 && (job->rows % 2u) == 0u);
+            pso = linear->pipelines[(q6pairs ? Affine6BitPairs : Affine6Bit) + (tile - 1)];
+            row_div = q6pairs ? 2 : 1;
         } else {
             bool q3pairs = (job->rows >= 256 && (job->rows % 2u) == 0u);
             pso = linear->pipelines[(q3pairs ? Affine3BitPairs : Affine3Bit) + (tile - 1)];
@@ -997,8 +1007,9 @@ static bool ops_encode_proj(EmlxLinear *linear, EmlxOpsState *st, id<MTLComputeC
             [enc setBufferOffset:x_f32_off + done * s.cols * sizeof(float) atIndex:0];
             [enc setBufferOffset:y_off + done * job->rows * sizeof(float) atIndex:2];
         }
+        size_t threads = (job->rows >= 256 && pso.maxTotalThreadsPerThreadgroup >= 128) ? 128 : SimdWidth;
         [enc dispatchThreads:MTLSizeMake((job->rows / row_div) * SimdWidth, groups, 1)
-       threadsPerThreadgroup:MTLSizeMake(SimdWidth, 1, 1)];
+       threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         done += groups * tile;
     }
     return true;

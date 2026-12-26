@@ -1207,6 +1207,74 @@ mod tests {
     }
 
     #[test]
+    fn affine_5bit_and_6bit_pairs_match_generic_oracle() {
+        let linear = Linear::new().unwrap();
+        let cols = 512usize;
+        let groups = cols / 64;
+        for rows in [128usize, 256usize] {
+        for bits in [5usize, 6usize] {
+            let mask = (1u32 << bits) - 1;
+            let row_bytes = cols * bits / 8;
+            let mut weights = vec![0u8; rows * row_bytes];
+            let mut scales_f32 = Vec::with_capacity(rows * groups);
+            let mut biases_f32 = Vec::with_capacity(rows * groups);
+            let mut dense = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                for g in 0..groups {
+                    let s = f32::from(bf16::from_f32(((r * 7 + g * 3) % 9 + 1) as f32 * 0.03125));
+                    let b = f32::from(bf16::from_f32((((r + g * 5) % 11) as f32 - 5.0) * 0.0625));
+                    scales_f32.push(s);
+                    biases_f32.push(b);
+                }
+                let rslice = &mut weights[r * row_bytes..(r + 1) * row_bytes];
+                for c in 0..cols {
+                    let code = ((r * 37 + c * 13 + bits * 7) as u32) & mask;
+                    for bit in 0..bits {
+                        let pos = c * bits + bit;
+                        rslice[pos / 8] |= (((code >> bit) & 1) as u8) << (pos % 8);
+                    }
+                    let g = c / 64;
+                    dense[r * cols + c] = code as f32 * scales_f32[r * groups + g] + biases_f32[r * groups + g];
+                }
+            }
+            let scales = encoded(Dtype::BF16, &scales_f32);
+            let biases = encoded(Dtype::BF16, &biases_f32);
+            let params = Affine { bits, group: 64, dtype: Dtype::BF16, scales: &scales, biases: &biases };
+            for batch in [1usize, 2, 5, 8] {
+                let inputs: Vec<Vec<f32>> = (0..batch)
+                    .map(|b| {
+                        (0..cols)
+                            .map(|c| ((((b * cols + c) * 19 + 5) % 23) as f32 - 11.0) * 0.05)
+                            .collect()
+                    })
+                    .collect();
+                let xs: Vec<&[f32]> = inputs.iter().map(Vec::as_slice).collect();
+                let mut expected = vec![vec![0.0f32; rows]; batch];
+                for b in 0..batch {
+                    for r in 0..rows {
+                        let mut acc = 0.0f32;
+                        for c in 0..cols {
+                            acc += inputs[b][c] * dense[r * cols + c];
+                        }
+                        expected[b][r] = acc;
+                    }
+                }
+                let ys = linear
+                    .apply_batch(&xs, None, rows, Dtype::U32, &weights, Some(params))
+                    .unwrap();
+                let max_err = ys
+                    .iter()
+                    .flatten()
+                    .zip(expected.iter().flatten())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(max_err < 1e-4, "{bits}-bit rows={rows} batch={batch} max_err={max_err}");
+            }
+        }
+        }
+    }
+
+    #[test]
     fn greedy_full_verification_tiles_match_staged_logits() {
         let gpu = Linear::new().unwrap();
         let (rows, width) = (1024, 512);

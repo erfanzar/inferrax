@@ -335,6 +335,212 @@ inline void seq3_dot(device const float *x, thread const Seq3Row (&rows)[R],
     seq3_dot_at<R, N, S>(x, inputs, rows, cols, lane, sum);
 }
 
+struct Seq5Row {
+    device const uint *words;
+    device const ushort *scales, *biases;
+};
+
+inline Seq5Row seq5_row(device const uint *words, device const ushort *scales,
+                        device const ushort *biases, uint cols, uint row) {
+    return {words + ulong(row) * ((cols >> 5) * 5u),
+            scales + ulong(row) * (cols >> 6),
+            biases + ulong(row) * (cols >> 6)};
+}
+
+inline ulong seq5_extract(uint w_lo, uint w_hi, uint lane) {
+    uint word0 = (lane * 5u) >> 2;
+    uint word1 = word0 + 1u;
+    uint sh = ((lane * 5u) & 3u) << 3;
+    uint a0 = simd_shuffle(w_lo, ushort(word0 & 31u));
+    uint a1 = simd_shuffle(w_hi, ushort(word0 & 7u));
+    uint lo = (word0 < 32u) ? a0 : a1;
+    uint b0 = simd_shuffle(w_lo, ushort(word1 & 31u));
+    uint b1 = simd_shuffle(w_hi, ushort(word1 & 7u));
+    uint hi = (word1 < 32u) ? b0 : b1;
+    return (ulong(lo) >> sh) | (ulong(hi) << (32u - sh));
+}
+
+template <uint R, uint N, uint S = 1>
+inline void seq5_dot_at(device const float *x, thread const uint (&inputs)[N],
+                        thread const Seq5Row (&rows)[R], uint cols, uint lane,
+                        thread float (&sum)[N][R]) {
+    uint lg = lane >> 3;
+    uint cols4 = cols >> 2;
+    device const float4 *x4 = reinterpret_cast<device const float4 *>(x);
+    for (uint col = 0; col < cols; col += 256 * S) {
+        uint w_lo[S][R], w_hi[S][R];
+        float sc[S][R], bi[S][R];
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < S; ++k) {
+            uint wb = ((col + k * 256u) >> 5) * 5u;
+            uint gi = (col >> 6) + k * 4 + lg;
+            #pragma clang loop unroll(full)
+            for (uint r = 0; r < R; ++r) {
+                w_lo[k][r] = rows[r].words[wb + lane];
+                w_hi[k][r] = (lane < 8u) ? rows[r].words[wb + 32u + lane] : 0u;
+                sc[k][r] = unpack_bf16_1(rows[r].scales[gi]);
+                bi[k][r] = unpack_bf16_1(rows[r].biases[gi]);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < S; ++k) {
+            uint xoff4 = ((col >> 2) + k * 64) + lane * 2;
+            if constexpr (N == 1) {
+                float4 xa = x4[ulong(inputs[0]) * cols4 + xoff4];
+                float4 xb = x4[ulong(inputs[0]) * cols4 + xoff4 + 1];
+                float sx = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
+                #pragma clang loop unroll(full)
+                for (uint r = 0; r < R; ++r) {
+                    ulong p = seq5_extract(w_lo[k][r], w_hi[k][r], lane);
+                    uint lo32 = uint(p);
+                    uint hi8 = uint(p >> 32);
+                    float4 ca = float4(lo32 & 31u, (lo32 >> 5) & 31u, (lo32 >> 10) & 31u, (lo32 >> 15) & 31u);
+                    float4 cb = float4((lo32 >> 20) & 31u, (lo32 >> 25) & 31u, ((lo32 >> 30) | (hi8 << 2)) & 31u, (hi8 >> 3) & 31u);
+                    float d = dot(ca, xa) + dot(cb, xb);
+                    sum[0][r] = fma(d, sc[k][r], fma(sx, bi[k][r], sum[0][r]));
+                }
+            } else {
+                float sx[N];
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < N; ++i) {
+                    float4 xa = x4[ulong(inputs[i]) * cols4 + xoff4];
+                    float4 xb = x4[ulong(inputs[i]) * cols4 + xoff4 + 1];
+                    sx[i] = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
+                }
+                #pragma clang loop unroll(full)
+                for (uint r = 0; r < R; ++r) {
+                    ulong p = seq5_extract(w_lo[k][r], w_hi[k][r], lane);
+                    uint lo32 = uint(p);
+                    uint hi8 = uint(p >> 32);
+                    float4 ca = float4(lo32 & 31u, (lo32 >> 5) & 31u, (lo32 >> 10) & 31u, (lo32 >> 15) & 31u);
+                    float4 cb = float4((lo32 >> 20) & 31u, (lo32 >> 25) & 31u, ((lo32 >> 30) | (hi8 << 2)) & 31u, (hi8 >> 3) & 31u);
+                    float s_r = sc[k][r], b_r = bi[k][r];
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0; i < N; ++i) {
+                        float4 xa = x4[ulong(inputs[i]) * cols4 + xoff4];
+                        float4 xb = x4[ulong(inputs[i]) * cols4 + xoff4 + 1];
+                        float d = dot(ca, xa) + dot(cb, xb);
+                        sum[i][r] = fma(d, s_r, fma(sx[i], b_r, sum[i][r]));
+                    }
+                }
+            }
+        }
+    }
+    for (uint i = 0; i < N; ++i)
+        for (uint r = 0; r < R; ++r) sum[i][r] = simd_sum(sum[i][r]);
+}
+
+template <uint R, uint N, uint S = 1>
+inline void seq5_dot(device const float *x, thread const Seq5Row (&rows)[R],
+                     uint cols, uint lane, thread float (&sum)[N][R]) {
+    uint inputs[N];
+    for (uint i = 0; i < N; ++i) inputs[i] = i;
+    seq5_dot_at<R, N, S>(x, inputs, rows, cols, lane, sum);
+}
+
+struct Seq6Row {
+    device const uint *words;
+    device const ushort *scales, *biases;
+};
+
+inline Seq6Row seq6_row(device const uint *words, device const ushort *scales,
+                        device const ushort *biases, uint cols, uint row) {
+    return {words + ulong(row) * ((cols >> 4) * 3u),
+            scales + ulong(row) * (cols >> 6),
+            biases + ulong(row) * (cols >> 6)};
+}
+
+inline ulong seq6_extract(uint w_lo, uint w_hi, uint lane) {
+    uint word0 = (lane * 3u) >> 1;
+    uint word1 = word0 + 1u;
+    uint sh = (lane & 1u) << 4;
+    uint a0 = simd_shuffle(w_lo, ushort(word0 & 31u));
+    uint a1 = simd_shuffle(w_hi, ushort(word0 & 15u));
+    uint lo = (word0 < 32u) ? a0 : a1;
+    uint b0 = simd_shuffle(w_lo, ushort(word1 & 31u));
+    uint b1 = simd_shuffle(w_hi, ushort(word1 & 15u));
+    uint hi = (word1 < 32u) ? b0 : b1;
+    return (ulong(lo) >> sh) | (ulong(hi) << (32u - sh));
+}
+
+template <uint R, uint N, uint S = 1>
+inline void seq6_dot_at(device const float *x, thread const uint (&inputs)[N],
+                        thread const Seq6Row (&rows)[R], uint cols, uint lane,
+                        thread float (&sum)[N][R]) {
+    uint lg = lane >> 3;
+    uint cols4 = cols >> 2;
+    device const float4 *x4 = reinterpret_cast<device const float4 *>(x);
+    for (uint col = 0; col < cols; col += 256 * S) {
+        uint w_lo[S][R], w_hi[S][R];
+        float sc[S][R], bi[S][R];
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < S; ++k) {
+            uint wb = ((col + k * 256u) >> 4) * 3u;
+            uint gi = (col >> 6) + k * 4 + lg;
+            #pragma clang loop unroll(full)
+            for (uint r = 0; r < R; ++r) {
+                w_lo[k][r] = rows[r].words[wb + lane];
+                w_hi[k][r] = (lane < 16u) ? rows[r].words[wb + 32u + lane] : 0u;
+                sc[k][r] = unpack_bf16_1(rows[r].scales[gi]);
+                bi[k][r] = unpack_bf16_1(rows[r].biases[gi]);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < S; ++k) {
+            uint xoff4 = ((col >> 2) + k * 64) + lane * 2;
+            if constexpr (N == 1) {
+                float4 xa = x4[ulong(inputs[0]) * cols4 + xoff4];
+                float4 xb = x4[ulong(inputs[0]) * cols4 + xoff4 + 1];
+                float sx = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
+                #pragma clang loop unroll(full)
+                for (uint r = 0; r < R; ++r) {
+                    ulong p = seq6_extract(w_lo[k][r], w_hi[k][r], lane);
+                    uint lo32 = uint(p);
+                    uint hi16 = uint(p >> 32);
+                    float4 ca = float4(lo32 & 63u, (lo32 >> 6) & 63u, (lo32 >> 12) & 63u, (lo32 >> 18) & 63u);
+                    float4 cb = float4((lo32 >> 24) & 63u, ((lo32 >> 30) | (hi16 << 2)) & 63u, (hi16 >> 4) & 63u, (hi16 >> 10) & 63u);
+                    float d = dot(ca, xa) + dot(cb, xb);
+                    sum[0][r] = fma(d, sc[k][r], fma(sx, bi[k][r], sum[0][r]));
+                }
+            } else {
+                float sx[N];
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < N; ++i) {
+                    float4 xa = x4[ulong(inputs[i]) * cols4 + xoff4];
+                    float4 xb = x4[ulong(inputs[i]) * cols4 + xoff4 + 1];
+                    sx[i] = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
+                }
+                #pragma clang loop unroll(full)
+                for (uint r = 0; r < R; ++r) {
+                    ulong p = seq6_extract(w_lo[k][r], w_hi[k][r], lane);
+                    uint lo32 = uint(p);
+                    uint hi16 = uint(p >> 32);
+                    float4 ca = float4(lo32 & 63u, (lo32 >> 6) & 63u, (lo32 >> 12) & 63u, (lo32 >> 18) & 63u);
+                    float4 cb = float4((lo32 >> 24) & 63u, ((lo32 >> 30) | (hi16 << 2)) & 63u, (hi16 >> 4) & 63u, (hi16 >> 10) & 63u);
+                    float s_r = sc[k][r], b_r = bi[k][r];
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0; i < N; ++i) {
+                        float4 xa = x4[ulong(inputs[i]) * cols4 + xoff4];
+                        float4 xb = x4[ulong(inputs[i]) * cols4 + xoff4 + 1];
+                        float d = dot(ca, xa) + dot(cb, xb);
+                        sum[i][r] = fma(d, s_r, fma(sx[i], b_r, sum[i][r]));
+                    }
+                }
+            }
+        }
+    }
+    for (uint i = 0; i < N; ++i)
+        for (uint r = 0; r < R; ++r) sum[i][r] = simd_sum(sum[i][r]);
+}
+
+template <uint R, uint N, uint S = 1>
+inline void seq6_dot(device const float *x, thread const Seq6Row (&rows)[R],
+                     uint cols, uint lane, thread float (&sum)[N][R]) {
+    uint inputs[N];
+    for (uint i = 0; i < N; ++i) inputs[i] = i;
+    seq6_dot_at<R, N, S>(x, inputs, rows, cols, lane, sum);
+}
+
 struct Seq2Row {
     device const uint *words;
     device const ushort *scales, *biases;
@@ -429,6 +635,34 @@ inline void seq3_tile(device const float *x, device const uint *words, device fl
     Seq3Row tile[R];
     for (uint r = 0; r < R; ++r) tile[r] = seq3_row(words, scales, biases, s.cols, r);
     seq3_dot<R, N, S>(x, tile, s.cols, lane, sum);
+    if (lane == 0) {
+        for (uint i = 0; i < N; ++i)
+            for (uint r = 0; r < R; ++r) y[ulong(i) * rows + r] = finish_row(sum[i][r], s.silu_scale);
+    }
+}
+
+template <uint R, uint N, uint S = 1>
+inline void seq5_tile(device const float *x, device const uint *words, device float *y,
+                      constant Layout &s, device const ushort *scales, device const ushort *biases,
+                      uint rows, uint lane) {
+    float sum[N][R] = {};
+    Seq5Row tile[R];
+    for (uint r = 0; r < R; ++r) tile[r] = seq5_row(words, scales, biases, s.cols, r);
+    seq5_dot<R, N, S>(x, tile, s.cols, lane, sum);
+    if (lane == 0) {
+        for (uint i = 0; i < N; ++i)
+            for (uint r = 0; r < R; ++r) y[ulong(i) * rows + r] = finish_row(sum[i][r], s.silu_scale);
+    }
+}
+
+template <uint R, uint N, uint S = 1>
+inline void seq6_tile(device const float *x, device const uint *words, device float *y,
+                      constant Layout &s, device const ushort *scales, device const ushort *biases,
+                      uint rows, uint lane) {
+    float sum[N][R] = {};
+    Seq6Row tile[R];
+    for (uint r = 0; r < R; ++r) tile[r] = seq6_row(words, scales, biases, s.cols, r);
+    seq6_dot<R, N, S>(x, tile, s.cols, lane, sum);
     if (lane == 0) {
         for (uint i = 0; i < N; ++i)
             for (uint r = 0; r < R; ++r) y[ulong(i) * rows + r] = finish_row(sum[i][r], s.silu_scale);
@@ -2979,6 +3213,118 @@ kernel void affine_3bit_pairs(device const float *x [[buffer(0)]],
     }
 }
 
+kernel void affine_5bit_tile(device const float *x [[buffer(0)]],
+                             device const uint *words [[buffer(1)]],
+                             device float *y [[buffer(2)]],
+                             constant Layout &s [[buffer(3)]],
+                             device const ushort *scales [[buffer(4)]],
+                             device const ushort *biases [[buffer(5)]],
+                             uint3 pos [[thread_position_in_grid]], uint3 grid [[threads_per_grid]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    uint row = pos.x / 32, rows = grid.x / 32, first = pos.y * PairTile;
+    x += ulong(first) * s.cols;
+    y += ulong(first) * rows + row;
+    words += ulong(row) * ((s.cols >> 5) * 5u);
+    scales += ulong(row) * (s.cols >> 6);
+    biases += ulong(row) * (s.cols >> 6);
+    if (PairTile == 8) seq5_tile<1, 8>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 7) seq5_tile<1, 7>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 6) seq5_tile<1, 6>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 5) seq5_tile<1, 5>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 4) seq5_tile<1, 4>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 3) seq5_tile<1, 3>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 2) seq5_tile<1, 2>(x, words, y, s, scales, biases, rows, lane);
+    else {
+        if (s.cols % 512 == 0) seq5_tile<1, 1, 2>(x, words, y, s, scales, biases, rows, lane);
+        else seq5_tile<1, 1>(x, words, y, s, scales, biases, rows, lane);
+    }
+}
+
+kernel void affine_5bit_pairs(device const float *x [[buffer(0)]],
+                              device const uint *words [[buffer(1)]],
+                              device float *y [[buffer(2)]],
+                              constant Layout &s [[buffer(3)]],
+                              device const ushort *scales [[buffer(4)]],
+                              device const ushort *biases [[buffer(5)]],
+                              uint3 pos [[thread_position_in_grid]], uint3 grid [[threads_per_grid]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    uint row = (pos.x / 32) * 2, rows = (grid.x / 32) * 2, first = pos.y * PairTile;
+    x += ulong(first) * s.cols;
+    y += ulong(first) * rows + row;
+    words += ulong(row) * ((s.cols >> 5) * 5u);
+    scales += ulong(row) * (s.cols >> 6);
+    biases += ulong(row) * (s.cols >> 6);
+    if (PairTile == 8) seq5_tile<2, 8>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 7) seq5_tile<2, 7>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 6) seq5_tile<2, 6>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 5) seq5_tile<2, 5>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 4) seq5_tile<2, 4>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 3) seq5_tile<2, 3>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 2) {
+        if (s.cols % 512 == 0) seq5_tile<2, 2, 2>(x, words, y, s, scales, biases, rows, lane);
+        else seq5_tile<2, 2>(x, words, y, s, scales, biases, rows, lane);
+    } else {
+        if (s.cols % 512 == 0) seq5_tile<2, 1, 2>(x, words, y, s, scales, biases, rows, lane);
+        else seq5_tile<2, 1>(x, words, y, s, scales, biases, rows, lane);
+    }
+}
+
+kernel void affine_6bit_tile(device const float *x [[buffer(0)]],
+                             device const uint *words [[buffer(1)]],
+                             device float *y [[buffer(2)]],
+                             constant Layout &s [[buffer(3)]],
+                             device const ushort *scales [[buffer(4)]],
+                             device const ushort *biases [[buffer(5)]],
+                             uint3 pos [[thread_position_in_grid]], uint3 grid [[threads_per_grid]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    uint row = pos.x / 32, rows = grid.x / 32, first = pos.y * PairTile;
+    x += ulong(first) * s.cols;
+    y += ulong(first) * rows + row;
+    words += ulong(row) * ((s.cols >> 4) * 3u);
+    scales += ulong(row) * (s.cols >> 6);
+    biases += ulong(row) * (s.cols >> 6);
+    if (PairTile == 8) seq6_tile<1, 8>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 7) seq6_tile<1, 7>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 6) seq6_tile<1, 6>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 5) seq6_tile<1, 5>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 4) seq6_tile<1, 4>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 3) seq6_tile<1, 3>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 2) seq6_tile<1, 2>(x, words, y, s, scales, biases, rows, lane);
+    else {
+        if (s.cols % 512 == 0) seq6_tile<1, 1, 2>(x, words, y, s, scales, biases, rows, lane);
+        else seq6_tile<1, 1>(x, words, y, s, scales, biases, rows, lane);
+    }
+}
+
+kernel void affine_6bit_pairs(device const float *x [[buffer(0)]],
+                              device const uint *words [[buffer(1)]],
+                              device float *y [[buffer(2)]],
+                              constant Layout &s [[buffer(3)]],
+                              device const ushort *scales [[buffer(4)]],
+                              device const ushort *biases [[buffer(5)]],
+                              uint3 pos [[thread_position_in_grid]], uint3 grid [[threads_per_grid]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    uint row = (pos.x / 32) * 2, rows = (grid.x / 32) * 2, first = pos.y * PairTile;
+    x += ulong(first) * s.cols;
+    y += ulong(first) * rows + row;
+    words += ulong(row) * ((s.cols >> 4) * 3u);
+    scales += ulong(row) * (s.cols >> 6);
+    biases += ulong(row) * (s.cols >> 6);
+    if (PairTile == 8) seq6_tile<2, 8>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 7) seq6_tile<2, 7>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 6) seq6_tile<2, 6>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 5) seq6_tile<2, 5>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 4) seq6_tile<2, 4>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 3) seq6_tile<2, 3>(x, words, y, s, scales, biases, rows, lane);
+    else if (PairTile == 2) {
+        if (s.cols % 512 == 0) seq6_tile<2, 2, 2>(x, words, y, s, scales, biases, rows, lane);
+        else seq6_tile<2, 2>(x, words, y, s, scales, biases, rows, lane);
+    } else {
+        if (s.cols % 512 == 0) seq6_tile<2, 1, 2>(x, words, y, s, scales, biases, rows, lane);
+        else seq6_tile<2, 1>(x, words, y, s, scales, biases, rows, lane);
+    }
+}
+
 inline Seq4Row expert_row(device const uint *w, uint row, uint cols, uint rows) {
     ulong elements = ulong(cols) * rows;
     auto scales = reinterpret_cast<device const ushort *>(w + elements / 8);
@@ -3034,7 +3380,8 @@ kernel void affine_gemv(device const float *x [[buffer(0)]],
     device const uchar *scale = scales + row * s.param_stride;
     device const uchar *bias = biases + row * s.param_stride;
     float sum = 0;
-    if (s.group == 64 && s.format == 2 && s.cols % 256 == 0 && (s.bits == 3 || s.bits == 4 || s.bits == 8)) {
+    if (s.group == 64 && s.format == 2 && s.cols % 256 == 0 &&
+        (s.bits == 3 || s.bits == 4 || s.bits == 5 || s.bits == 6 || s.bits == 8)) {
         auto a = reinterpret_cast<device const ushort *>(scale);
         auto b = reinterpret_cast<device const ushort *>(bias);
         float sum1[1][1] = {};
@@ -3044,6 +3391,12 @@ kernel void affine_gemv(device const float *x [[buffer(0)]],
         } else if (s.bits == 8) {
             Seq8Row r[1] = {{reinterpret_cast<device const uint2 *>(weights + row * s.weight_stride), a, b}};
             seq8_dot<1, 1, 1>(x, r, s.cols, lane, sum1);
+        } else if (s.bits == 5) {
+            Seq5Row r[1] = {{words, a, b}};
+            seq5_dot<1, 1, 1>(x, r, s.cols, lane, sum1);
+        } else if (s.bits == 6) {
+            Seq6Row r[1] = {{words, a, b}};
+            seq6_dot<1, 1, 1>(x, r, s.cols, lane, sum1);
         } else {
             Seq3Row r[1] = {{words, a, b}};
             seq3_dot<1, 1, 1>(x, r, s.cols, lane, sum1);

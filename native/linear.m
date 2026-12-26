@@ -115,7 +115,11 @@ enum { Dense, Affine, SwiGlu, ExpertGrid, DeltaConv, DeltaPrepare, DeltaUpdate, 
        AffineByteK4 = AffineBytePairs + 8,
        Affine3Bit = AffineByteK4 + 8,
        Affine3BitPairs = Affine3Bit + 8,
-       DenseBf16K4 = Affine3BitPairs + 8,
+       Affine5Bit = Affine3BitPairs + 8,
+       Affine5BitPairs = Affine5Bit + 8,
+       Affine6Bit = Affine5BitPairs + 8,
+       Affine6BitPairs = Affine6Bit + 8,
+       DenseBf16K4 = Affine6BitPairs + 8,
        DFlashGemm = DenseBf16K4 + 8,
        DFlashGemmK4 = DFlashGemm + 8,
        DFlashSwiGlu = DFlashGemmK4 + 8,
@@ -375,7 +379,11 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
         _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == AffineByteK4 - AffineBytePairs, "missing byte pairs tile");
         _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == Affine3Bit - AffineByteK4, "missing byte k4 tile");
         _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == Affine3BitPairs - Affine3Bit, "missing 3bit tile");
-        _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == DenseBf16K4 - Affine3BitPairs, "missing 3bit pairs tile");
+        _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == Affine5Bit - Affine3BitPairs, "missing 3bit pairs tile");
+        _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == Affine5BitPairs - Affine5Bit, "missing 5bit tile");
+        _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == Affine6Bit - Affine5BitPairs, "missing 5bit pairs tile");
+        _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == Affine6BitPairs - Affine6Bit, "missing 6bit tile");
+        _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == DenseBf16K4 - Affine6BitPairs, "missing 6bit pairs tile");
         _Static_assert(sizeof(PairTiles) / sizeof(*PairTiles) == DFlashGemm - DenseBf16K4, "missing dense bf16 k4 tile");
         for (NSUInteger i = 0; i < PipelineCount; ++i) {
             NSString *name = i < HcUpMix ? names[i]
@@ -398,7 +406,11 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
                            : i < AffineByteK4 ? @"affine_byte_pairs"
                            : i < Affine3Bit ? @"affine_byte_k4"
                            : i < Affine3BitPairs ? @"affine_3bit_tile"
-                           : i < DenseBf16K4 ? @"affine_3bit_pairs"
+                           : i < Affine5Bit ? @"affine_3bit_pairs"
+                           : i < Affine5BitPairs ? @"affine_5bit_tile"
+                           : i < Affine6Bit ? @"affine_5bit_pairs"
+                           : i < Affine6BitPairs ? @"affine_6bit_tile"
+                           : i < DenseBf16K4 ? @"affine_6bit_pairs"
                            : i < DFlashGemm ? @"dense_bf16_k4"
                            : i < DFlashGemmK4 ? @"dflash_bf16_gemm"
                            : i < DFlashSwiGlu ? @"dflash_bf16_gemm_k4"
@@ -436,7 +448,11 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
                              : i < AffineByteK4 ? PairTiles[i - AffineBytePairs]
                              : i < Affine3Bit ? PairTiles[i - AffineByteK4]
                              : i < Affine3BitPairs ? PairTiles[i - Affine3Bit]
-                             : i < DenseBf16K4 ? PairTiles[i - Affine3BitPairs]
+                             : i < Affine5Bit ? PairTiles[i - Affine3BitPairs]
+                             : i < Affine5BitPairs ? PairTiles[i - Affine5Bit]
+                             : i < Affine6Bit ? PairTiles[i - Affine5BitPairs]
+                             : i < Affine6BitPairs ? PairTiles[i - Affine6Bit]
+                             : i < DenseBf16K4 ? PairTiles[i - Affine6BitPairs]
                              : PairTiles[i - DenseBf16K4];
                 MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
                 [values setConstantValue:&val type:MTLDataTypeUInt atIndex:0];
@@ -800,12 +816,14 @@ static void project_opts_ex(EmlxLinear *linear, id<MTLComputeCommandEncoder> enc
     bool lanes = slice.direct && stripe;
     bool byte_fast = s.bits == 8 && s.format == 2 && s.group == 64 && s.cols % 256 == 0;
     bool q3_fast = s.bits == 3 && s.format == 2 && s.group == 64 && s.cols % 256 == 0;
+    bool q5_fast = s.bits == 5 && s.format == 2 && s.group == 64 && s.cols % 256 == 0;
+    bool q6_fast = s.bits == 6 && s.format == 2 && s.group == 64 && s.cols % 256 == 0;
     bool pairs = lanes && count >= 1024 && count % 2 == 0;
     bool longRows = lanes && s.cols >= 4096 && s.cols % 1024 == 0 && count <= 512;
     size_t tile = stripe && inputs % 4 == 0 ? 4 : 1;
     s.lane_tile = (uint32_t)count;
     id<MTLComputePipelineState> pipeline = linear->pipelines[tile == 4 ? AffineTile : s.bits ? Affine : Dense];
-    if (!lanes && !byte_fast && !q3_fast) [encoder setComputePipelineState:pipeline];
+    if (!lanes && !byte_fast && !q3_fast && !q5_fast && !q6_fast) [encoder setComputePipelineState:pipeline];
     [encoder setBuffer:linear->staging offset:slice.input atIndex:0];
     [encoder setBuffer:weights offset:slice.weights atIndex:1];
     [encoder setBuffer:linear->staging offset:slice.result atIndex:2];
@@ -1157,17 +1175,20 @@ static void project_opts_ex(EmlxLinear *linear, id<MTLComputeCommandEncoder> enc
                 done += groups * tile;
                 continue;
             }
-            if (q3_fast) {
+            if (q3_fast || q5_fast || q6_fast) {
                 tile = MIN(left, 8);
-                bool q3pairs = count >= 256 && count % 2 == 0;
-                pipeline = linear->pipelines[(q3pairs ? Affine3BitPairs : Affine3Bit) + (tile - 1)];
+                bool qpairs = count >= 256 && count % 2 == 0;
+                size_t base_k = q5_fast ? (qpairs ? Affine5BitPairs : Affine5Bit)
+                              : q6_fast ? (qpairs ? Affine6BitPairs : Affine6Bit)
+                                        : (qpairs ? Affine3BitPairs : Affine3Bit);
+                pipeline = linear->pipelines[base_k + (tile - 1)];
                 [encoder setComputePipelineState:pipeline];
                 if (done) {
                     [encoder setBufferOffset:slice.input + done * s.cols * sizeof(float) atIndex:0];
                     [encoder setBufferOffset:slice.result + done * count * sizeof(float) atIndex:2];
                 }
                 size_t groups = left / tile;
-                size_t row_div = q3pairs ? 2 : 1;
+                size_t row_div = qpairs ? 2 : 1;
                 size_t threads = count > 256 && pipeline.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
                 [encoder dispatchThreads:MTLSizeMake(count / row_div * SimdWidth, groups, 1)
                         threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
