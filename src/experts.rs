@@ -177,7 +177,8 @@ impl ExpertCache {
                 .map_err(|error| format!("spawn expert reader: {error}"))?;
             workers.push(handle);
         }
-        let slab_bytes = if budget >= 256 << 20 { 128 << 20 }
+        let slab_bytes = if budget >= 16 << 30 { 256 << 20 }
+            else if budget >= 256 << 20 { 128 << 20 }
             else if budget >= 64 << 20 { 64 << 20 }
             else { 0 };
         Ok(Self {
@@ -302,7 +303,10 @@ impl ExpertCache {
                 );
             }
         }
-        if self.slabs.len().saturating_mul(self.slab_bytes) >= self.budget.saturating_add(3 * self.slab_bytes) {
+        let per_slab = (self.slab_bytes / bytes).max(1);
+        let usable_per_slab = per_slab.saturating_mul(bytes).max(1);
+        let max_slabs = self.budget.div_ceil(usable_per_slab).saturating_add(3);
+        if self.slabs.len() >= max_slabs {
             return (None, false);
         }
         let Some(slab) = gpu.alloc_slab(self.slab_bytes) else {
@@ -1547,5 +1551,31 @@ mod tests {
         assert!(!cache.contains("layers.0.switch_mlp.gate_proj", 0));
         assert!(!cache.contains("layers.0.switch_mlp.gate_proj", 1));
         cache.set_pinned_prefix(None);
+    }
+
+    #[test]
+    fn slab_tier_and_max_slabs_account_for_per_slab_rounding_slack() {
+        let big = ExpertCache::new(vec![], 16 << 30).unwrap();
+        assert_eq!(big.slab_bytes, 256 << 20);
+        let med = ExpertCache::new(vec![], 256 << 20).unwrap();
+        assert_eq!(med.slab_bytes, 128 << 20);
+
+        // With 64 MiB slabs and 40 MiB planes, only 1 plane fits per slab (usable_per_slab = 40 MiB).
+        // Under a 64 MiB budget, max_slabs = ceil(64 / 40) + 3 = 5 (vs 4 if ignoring rounding slack).
+        let gpu = Linear::new().unwrap();
+        let plane = 40 << 20;
+        let mut cache = ExpertCache::new(vec![], 64 << 20).unwrap();
+        assert_eq!(cache.slab_bytes, 64 << 20);
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            let (buf, oom) = cache.alloc_slab_slice(&gpu, plane);
+            assert!(!oom);
+            held.push(buf.expect("expected slab allocation within usable_per_slab budget"));
+        }
+        assert_eq!(cache.slabs.len(), 5);
+        let (buf, oom) = cache.alloc_slab_slice(&gpu, plane);
+        assert!(!oom);
+        assert!(buf.is_none(), "allocation past max_slabs must stop");
+        drop(held);
     }
 }

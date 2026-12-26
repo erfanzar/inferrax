@@ -166,7 +166,14 @@ pub fn recommended_cache_budgets(model: &Checkpoint) -> (usize, usize) {
     let host_gib = total_memory_bytes() >> 30;
     let low_ram = host_gib > 0 && host_gib < 40;
     let shared_bytes = if model_type == "mistral_large5" {
-        if low_ram { 4096 << 20 } else { 6144 << 20 }
+        let wide_m5 = model.text().get("hidden_size").and_then(Value::as_u64).unwrap_or(0) > 3072;
+        if wide_m5 {
+            20480 << 20
+        } else if low_ram {
+            4096 << 20
+        } else {
+            6144 << 20
+        }
     } else if matches!(model_type, "inkling2" | "inkling2_text") {
         if low_ram { 3072 << 20 } else { 4096 << 20 }
     } else if matches!(model_type, "inkling2_loop" | "inkling2_loop_text") {
