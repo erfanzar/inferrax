@@ -961,7 +961,11 @@ impl<'a> Scheduler<'a> {
             let target_ms = target_start.and_then(|t| {
                 (misses_delta == 0).then(|| t.elapsed().as_secs_f32() * 1000.0)
             });
-            for (i, chunk) in (first..last).zip(chunks) {
+            let group_len = last - first;
+            let batch_mtp = self.builtin_mtp && self.dflash.is_none() && group_len > 1;
+            let mut row_drafts: Vec<Vec<i32>> = if batch_mtp { vec![Vec::new(); group_len] } else { Vec::new() };
+            let mut mtp_pending: Vec<(usize, u64, u32, usize)> = Vec::new();
+            for (slot, (i, chunk)) in (first..last).zip(chunks).enumerate() {
                 let handle = plan.handles[i];
                 let result = match chunk {
                     Ok((decoder, chunk_tokens)) => outputs.next().ok_or("missing decoder row")?.map(|row| (decoder, chunk_tokens, row)),
@@ -1136,6 +1140,24 @@ impl<'a> Scheduler<'a> {
                                             }
                                         }
                                     }
+                                } else if self.builtin_mtp && batch_mtp {
+                                    let anchor = *ids.last().expect("nonempty ids");
+                                    let eff_cap = if self.checkpoint.has_inkling2_mtp() {
+                                        if sequence.mtp_acc_ewma < 0.70 {
+                                            cap.min(2)
+                                        } else if sequence.mtp_acc_ewma < 1.35 {
+                                            cap.min(3)
+                                        } else {
+                                            cap
+                                        }
+                                    } else if sequence.mtp_acc_ewma < 0.40 {
+                                        cap.min(1)
+                                    } else if sequence.mtp_acc_ewma < 1.55 {
+                                        cap.min(2)
+                                    } else {
+                                        cap
+                                    };
+                                    mtp_pending.push((slot, handle, anchor, eff_cap));
                                 } else {
                                     let proposed: Vec<i32> = if self.builtin_mtp {
                                         let anchor = *ids.last().expect("nonempty ids");
@@ -1190,7 +1212,50 @@ impl<'a> Scheduler<'a> {
                 }
                 offsets.push(i32::try_from(sampled.len()).map_err(|_| "sample offsets exceed i32::MAX")?);
                 accepted.push(matches);
-                draft_offsets.push(i32::try_from(drafts.len()).map_err(|_| "draft offsets exceed i32::MAX")?);
+                if !batch_mtp {
+                    draft_offsets.push(i32::try_from(drafts.len()).map_err(|_| "draft offsets exceed i32::MAX")?);
+                }
+            }
+            if batch_mtp {
+                if !mtp_pending.is_empty() {
+                    let mut taken: Vec<(usize, u64, Decoder, u32, usize)> = Vec::with_capacity(mtp_pending.len());
+                    for (slot, handle, anchor, eff_cap) in mtp_pending {
+                        let dec = self.sequences.get_mut(&handle)
+                            .and_then(|seq| seq.decoder.take())
+                            .ok_or("scheduled decoder disappeared before batched MTP")?;
+                        taken.push((slot, handle, dec, anchor, eff_cap));
+                    }
+                    let batch_res = {
+                        let mut batch_refs: Vec<(&mut Decoder, u32, usize)> = taken
+                            .iter_mut()
+                            .map(|(_, _, dec, anchor, cap)| (dec, *anchor, *cap))
+                            .collect();
+                        Decoder::propose_mtp_batch(&mut batch_refs)
+                    };
+                    for ((slot, handle, dec, _, _), res) in taken.into_iter().zip(batch_res) {
+                        let seq_id = if let Some(seq) = self.sequences.get_mut(&handle) {
+                            seq.decoder = Some(dec);
+                            seq.id.clone()
+                        } else {
+                            String::new()
+                        };
+                        match res {
+                            Ok(toks) => {
+                                row_drafts[slot] = toks.into_iter()
+                                    .map(|id| id as i32)
+                                    .take_while(|id| !self.stop_ids.contains(id))
+                                    .collect();
+                            }
+                            Err(err) => {
+                                eprintln!("warning: skipping MTP draft for {seq_id}: {err}");
+                            }
+                        }
+                    }
+                }
+                for row in row_drafts {
+                    drafts.extend(row);
+                    draft_offsets.push(i32::try_from(drafts.len()).map_err(|_| "draft offsets exceed i32::MAX")?);
+                }
             }
             first = last;
         }
