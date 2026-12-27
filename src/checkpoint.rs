@@ -2270,6 +2270,14 @@ impl Checkpoint {
             && self.config.get("mtp_config").is_some_and(Value::is_object)
     }
 
+    /// True if this checkpoint is a dense Muse Glimmer target (flat Metal 4.1 NAX verify up to M=16).
+    pub fn is_muse_glimmer(&self) -> bool {
+        self.text()
+            .get("model_type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| matches!(t, "muse_glimmer" | "muse_glimmer_text"))
+    }
+
     /// Attach a standalone `mtp.safetensors` file (or directory containing it) for Inkling-2 DSpark/MTP.
     pub fn set_mtp_path(&mut self, path: &Path, fmt: QuantFormat) -> Result<(), String> {
         if !self.is_inkling2_mtp_target() {

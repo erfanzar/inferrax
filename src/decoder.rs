@@ -494,6 +494,107 @@ impl Decoder<'_> {
             }).collect();
         }
         if matches!(first.state, State::MuseGlimmer(_)) {
+            let all_mg = rows.len() >= 2
+                && rows.iter().all(|(d, _)| {
+                    std::ptr::eq(d.checkpoint, c) && matches!(d.state, State::MuseGlimmer(_))
+                });
+            if all_mg {
+                let mut out: Vec<Result<(Vec<u32>, usize, usize, Vec<Vec<f32>>), String>> =
+                    Vec::with_capacity(rows.len());
+                let mut offset = 0usize;
+                while offset < rows.len() {
+                    let mut end_idx = offset;
+                    let mut sum = 0usize;
+                    while end_idx < rows.len() {
+                        let tlen = rows[end_idx].1.len();
+                        if end_idx > offset && sum + tlen > 16 {
+                            break;
+                        }
+                        sum += tlen;
+                        end_idx += 1;
+                    }
+                    let slice = &mut rows[offset..end_idx];
+                    if slice.len() >= 2 && sum <= 16 {
+                        let mut starts = Vec::with_capacity(slice.len());
+                        let mut submitted = Vec::with_capacity(slice.len());
+                        for (decoder, tokens) in slice.iter_mut() {
+                            match decoder.begin_chunk(tokens) {
+                                Ok(end) => {
+                                    starts.push(Ok(end - tokens.len()));
+                                    submitted.push(tokens.len() - 1);
+                                }
+                                Err(e) => {
+                                    starts.push(Err(e));
+                                    submitted.push(0);
+                                }
+                            }
+                        }
+                        if starts.iter().all(Result::is_ok) {
+                            let mut batch_rows: Vec<(&mut MuseGlimmer, &[u32], usize)> =
+                                Vec::with_capacity(slice.len());
+                            for ((decoder, tokens), st) in slice.iter_mut().zip(&starts) {
+                                let State::MuseGlimmer(mg) = &mut decoder.state else { unreachable!() };
+                                batch_rows.push((mg, *tokens, *st.as_ref().unwrap()));
+                            }
+                            match MuseGlimmer::forward_batch_capturing(c, &mut batch_rows, capture_layers, true) {
+                                Ok((all_ids, mut all_caps)) => {
+                                    for (i, (decoder, tokens)) in slice.iter_mut().enumerate() {
+                                        let start = *starts[i].as_ref().unwrap();
+                                        let target_ids = &all_ids[i];
+                                        let accepted = target_ids
+                                            .iter()
+                                            .zip(&tokens[1..])
+                                            .take_while(|(a, b)| a == b)
+                                            .count();
+                                        let keep = accepted + 1;
+                                        let mut cap = std::mem::take(&mut all_caps[i]);
+                                        if capture_layers.is_some() {
+                                            cap.truncate(keep);
+                                        }
+                                        decoder.finish_advance(start + keep);
+                                        out.push(Ok((target_ids[..keep].to_vec(), submitted[i], 0, cap)));
+                                    }
+                                    offset = end_idx;
+                                    continue;
+                                }
+                                Err(e) => {
+                                    for _ in 0..slice.len() {
+                                        out.push(Err(e.clone()));
+                                    }
+                                    offset = end_idx;
+                                    continue;
+                                }
+                            }
+                        }
+                        for ((decoder, tokens), st) in slice.iter_mut().zip(starts) {
+                            let res = st.and_then(|start| {
+                                let submitted = tokens.len() - 1;
+                                let State::MuseGlimmer(s) = &mut decoder.state else { unreachable!() };
+                                let (ids, replayed, captured) =
+                                    s.verify_greedy_capturing(c, tokens, start, capture_layers)?;
+                                decoder.finish_advance(start + ids.len());
+                                Ok((ids, submitted, replayed, captured))
+                            });
+                            out.push(res);
+                        }
+                    } else {
+                        for (decoder, tokens) in slice.iter_mut() {
+                            let res = decoder.begin_chunk(tokens).and_then(|end| {
+                                let start = end - tokens.len();
+                                let submitted = tokens.len() - 1;
+                                let State::MuseGlimmer(s) = &mut decoder.state else { unreachable!() };
+                                let (ids, replayed, captured) =
+                                    s.verify_greedy_capturing(c, tokens, start, capture_layers)?;
+                                decoder.finish_advance(start + ids.len());
+                                Ok((ids, submitted, replayed, captured))
+                            });
+                            out.push(res);
+                        }
+                    }
+                    offset = end_idx;
+                }
+                return out;
+            }
             return rows.iter_mut().map(|(decoder, tokens)| {
                 if !std::ptr::eq(decoder.checkpoint, c) {
                     return Err("mixed verification checkpoints".into());
@@ -763,6 +864,93 @@ impl Decoder<'_> {
     {
         let Some((first, _)) = rows.first() else { return Vec::new() };
         let checkpoint = first.checkpoint;
+        if rows.len() >= 2
+            && rows.iter().all(|(d, _)| {
+                std::ptr::eq(d.checkpoint, checkpoint) && matches!(d.state, State::MuseGlimmer(_))
+            })
+        {
+            let mut out = Vec::with_capacity(rows.len());
+            let mut offset = 0usize;
+            while offset < rows.len() {
+                let mut end_idx = offset;
+                let mut sum = 0usize;
+                while end_idx < rows.len() {
+                    let tlen = rows[end_idx].1.len();
+                    if end_idx > offset && sum + tlen > 16 {
+                        break;
+                    }
+                    sum += tlen;
+                    end_idx += 1;
+                }
+                let slice = &mut rows[offset..end_idx];
+                let slice_emits = &emits[offset..end_idx];
+                if slice.len() >= 2 && sum <= 16 {
+                    let mut ends = Vec::with_capacity(slice.len());
+                    for (decoder, tokens) in slice.iter_mut() {
+                        ends.push(decoder.begin_chunk(tokens));
+                    }
+                    if ends.iter().all(Result::is_ok) {
+                        let any_emit = slice_emits.iter().any(|&e| e);
+                        let mut batch_rows: Vec<(&mut MuseGlimmer, &[u32], usize)> =
+                            Vec::with_capacity(slice.len());
+                        for ((decoder, tokens), end_r) in slice.iter_mut().zip(&ends) {
+                            let end = *end_r.as_ref().unwrap();
+                            let State::MuseGlimmer(mg) = &mut decoder.state else { unreachable!() };
+                            batch_rows.push((mg, *tokens, end - tokens.len()));
+                        }
+                        match MuseGlimmer::forward_batch_capturing(
+                            checkpoint,
+                            &mut batch_rows,
+                            capture_layers,
+                            any_emit,
+                        ) {
+                            Ok((all_ids, mut all_caps)) => {
+                                for (i, end_r) in ends.into_iter().enumerate() {
+                                    let end = end_r.unwrap();
+                                    let pre_tok = if slice_emits[i] {
+                                        all_ids[i].last().copied()
+                                    } else {
+                                        None
+                                    };
+                                    out.push(Ok((end, Vec::new(), std::mem::take(&mut all_caps[i]), pre_tok)));
+                                }
+                                offset = end_idx;
+                                continue;
+                            }
+                            Err(e) => {
+                                for _ in 0..slice.len() {
+                                    out.push(Err(e.clone()));
+                                }
+                                offset = end_idx;
+                                continue;
+                            }
+                        }
+                    }
+                    for (((decoder, tokens), end_r), &emit) in slice.iter_mut().zip(ends).zip(slice_emits) {
+                        let res = end_r.and_then(|end| {
+                            let start = end - tokens.len();
+                            let State::MuseGlimmer(s) = &mut decoder.state else { unreachable!() };
+                            let (_, pre_tok, captured) = s.forward_tokens_capturing(
+                                checkpoint,
+                                tokens,
+                                start,
+                                false,
+                                emit,
+                                capture_layers,
+                            )?;
+                            Ok((end, Vec::new(), captured, pre_tok))
+                        });
+                        out.push(res);
+                    }
+                } else {
+                    for ((decoder, tokens), &emit) in slice.iter_mut().zip(slice_emits) {
+                        out.push(decoder.forward_chunk_capturing(tokens, capture_layers, emit));
+                    }
+                }
+                offset = end_idx;
+            }
+            return out;
+        }
         if rows.len() == 1 || !rows.iter().all(|(decoder, _)| {
             std::ptr::eq(decoder.checkpoint, checkpoint) && matches!(decoder.state, State::Qwen4(_))
         }) {

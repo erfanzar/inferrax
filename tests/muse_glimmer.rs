@@ -2,7 +2,7 @@
 
 use half::bf16;
 use inferrax::scheduler::{Scheduler, SchedulerOptions};
-use inferrax::{Checkpoint, KvCacheMode, QuantFormat, greedy_token};
+use inferrax::{Checkpoint, DFlash2, KvCacheMode, QuantFormat, greedy_token};
 use safetensors::{Dtype, serialize, tensor::TensorView};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -59,6 +59,43 @@ impl Fixture {
         let data: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
         self.exact_f32.insert(k.clone(), vals);
         self.tensors.insert(k, (Dtype::F32, sh.to_vec(), data));
+    }
+
+    fn affine_g64(&mut self, base: &str, rows: usize, cols: usize, bits: usize, seed: usize, scale: f32) {
+        assert_eq!(cols % 64, 0);
+        assert_eq!((cols * bits) % 32, 0);
+        let groups = cols / 64;
+        let words_per_row = (cols * bits) / 32;
+        let row_bytes = words_per_row * 4;
+        let mut w_raw = vec![0u8; rows * row_bytes];
+        let mut s_raw = Vec::with_capacity(rows * groups * 2);
+        let mut b_raw = Vec::with_capacity(rows * groups * 2);
+        let mask = (1u32 << bits) - 1;
+        let step = scale / (mask as f32).max(1.0);
+        let mut st = (seed as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1);
+        let mut next = || -> u32 {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (st >> 32) as u32
+        };
+        for r in 0..rows {
+            for _g in 0..groups {
+                let sc = bf16::from_f32(((next() % 5) + 1) as f32 * step);
+                let bi = bf16::from_f32(-0.5 * sc.to_f32() * (mask as f32) + ((next() % 11) as f32 - 5.0) * step * 0.1);
+                s_raw.extend_from_slice(&sc.to_le_bytes());
+                b_raw.extend_from_slice(&bi.to_le_bytes());
+            }
+            let row_slice = &mut w_raw[r * row_bytes..(r + 1) * row_bytes];
+            for c in 0..cols {
+                let code = next() & mask;
+                for bit in 0..bits {
+                    let pos = c * bits + bit;
+                    row_slice[pos / 8] |= (((code >> bit) & 1) as u8) << (pos % 8);
+                }
+            }
+        }
+        self.tensors.insert(format!("{base}.weight"), (Dtype::U32, vec![rows, words_per_row], w_raw));
+        self.tensors.insert(format!("{base}.scales"), (Dtype::BF16, vec![rows, groups], s_raw));
+        self.tensors.insert(format!("{base}.biases"), (Dtype::BF16, vec![rows, groups], b_raw));
     }
 
     fn write(&self, dir: &TempDir, cfg: &Value) {
@@ -551,4 +588,198 @@ fn muse_glimmer_scheduler_prefix_cache_and_mxfp4_quant() {
         sched.prefix_cache_stats().hits >= 2,
         "expected >= 2 prefix cache hits on shared 6-token boundary"
     );
+}
+
+#[test]
+fn muse_glimmer_oq4e_mixed_bits_dflash2_block16_and_batched_cc4() {
+    let target_dir = TempDir::new("oqe_target");
+    let draft_dir = TempDir::new("oqe_dflash2");
+    let h = 256usize;
+    let inter = 512usize;
+    let nq = 4usize;
+    let nk = 2usize;
+    let hd = 64usize;
+    let vocab = 64usize;
+    let num_layers = 4usize;
+    let q_dim = nq * hd;
+    let kv_dim = nk * hd;
+
+    let mut fx = Fixture::default();
+    let mut quant_map = serde_json::Map::new();
+    quant_map.insert("group_size".into(), json!(64));
+    quant_map.insert("bits".into(), json!(4));
+    quant_map.insert("mode".into(), json!("affine"));
+
+    // Mirror avi0n/Muse-Glimmer-1.5-30B-oQ4e: 5-bit embed_tokens, 6-bit lm_head, mixed 4/5-bit layers.
+    quant_map.insert("language_model.model.embed_tokens".into(), json!({ "group_size": 64, "bits": 5 }));
+    quant_map.insert("language_model.lm_head".into(), json!({ "group_size": 64, "bits": 6 }));
+    fx.affine_g64("language_model.model.embed_tokens", vocab, h, 5, 11, 0.3);
+    fx.affine_g64("language_model.lm_head", vocab, h, 6, 17, 0.3);
+    fx.bf16("language_model.model.norm.weight", &[h], 23, 0.2);
+
+    for l in 0..num_layers {
+        let lp = format!("language_model.model.layers.{l}");
+        let is_global = (l + 1) % 4 == 0;
+        fx.bf16(format!("{lp}.input_layernorm.weight"), &[h], 100 + l * 10, 0.15);
+        fx.bf16(format!("{lp}.post_attention_layernorm.weight"), &[h], 101 + l * 10, 0.15);
+        fx.bf16(format!("{lp}.pre_feedforward_layernorm.weight"), &[h], 102 + l * 10, 0.15);
+        fx.bf16(format!("{lp}.post_feedforward_layernorm.weight"), &[h], 103 + l * 10, 0.15);
+        let (qkv_b, o_b, up_b, dn_b) = if is_global { (5, 5, 4, 5) } else { (4, 5, 4, 4) };
+        let mut add = |name: String, rows: usize, cols: usize, bits: usize, seed: usize| {
+            if bits != 4 {
+                quant_map.insert(name.clone(), json!({ "group_size": 64, "bits": bits }));
+            }
+            fx.affine_g64(&name, rows, cols, bits, seed, 0.25);
+        };
+        add(format!("{lp}.self_attn.q_proj"), q_dim, h, qkv_b, 200 + l * 10);
+        add(format!("{lp}.self_attn.k_proj"), kv_dim, h, qkv_b, 201 + l * 10);
+        add(format!("{lp}.self_attn.v_proj"), kv_dim, h, qkv_b, 202 + l * 10);
+        add(format!("{lp}.self_attn.gate_proj"), q_dim, h, 4, 203 + l * 10);
+        add(format!("{lp}.self_attn.o_proj"), h, q_dim, o_b, 204 + l * 10);
+        add(format!("{lp}.mlp.gate_proj"), inter, h, up_b, 205 + l * 10);
+        add(format!("{lp}.mlp.up_proj"), inter, h, up_b, 206 + l * 10);
+        add(format!("{lp}.mlp.down_proj"), h, inter, dn_b, 207 + l * 10);
+    }
+
+    let cfg = json!({
+        "model_type": "muse_glimmer",
+        "hidden_size": h,
+        "intermediate_size": inter,
+        "num_hidden_layers": num_layers,
+        "num_attention_heads": nq,
+        "num_key_value_heads": nk,
+        "head_dim": hd,
+        "vocab_size": vocab,
+        "max_position_embeddings": 4096,
+        "rms_norm_eps": 1e-5,
+        "post_norm_eps": 1e-8,
+        "qk_scale_factor": 3.87,
+        "output_multiplier": 0.19611613513818404,
+        "final_logit_softcapping": 20.0,
+        "sliding_window": 8,
+        "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+        "layer_rope_theta": [500_000.0, 500_000.0, 500_000.0, 0.0],
+        "tie_word_embeddings": false,
+        "quantization": Value::Object(quant_map)
+    });
+    fx.write(&target_dir, &cfg);
+
+    // DFlash2 fixture with `block_size: 16` (matching official Muse-Glimmer-1.5-30B-assistant).
+    let mut dfx = Fixture::default();
+    let target_layers = [1usize, 3usize];
+    let ks = 2usize;
+    let gs = 16usize;
+    let rank = 32usize;
+    let df_cfg = json!({
+        "hidden_size": h,
+        "intermediate_size": 256,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "head_dim": 64,
+        "vocab_size": vocab,
+        "block_size": 16,
+        "sliding_window": 32,
+        "is_causal": true,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 10000.0,
+        "dflash_config": {
+            "block_size": 16,
+            "target_layer_ids": target_layers,
+            "mask_token_id": 0,
+            "conv_kernel_size": ks,
+            "conv_group_size": gs,
+            "selector_rank": rank,
+            "selector_top_k": 4
+        }
+    });
+    dfx.bf16("fc.weight", &[h, target_layers.len() * h], 301, 0.1);
+    dfx.bf16("hidden_norm.weight", &[h], 302, 0.1);
+    dfx.bf16("norm.weight", &[h], 303, 0.1);
+    dfx.bf16("candidate_selector.hidden_projection.weight", &[rank, h], 304, 0.1);
+    dfx.bf16("candidate_selector.predecessor_codebook", &[vocab, rank], 305, 0.1);
+    dfx.bf16("candidate_selector.successor_codebook", &[vocab, rank], 306, 0.1);
+    dfx.bf16("layers.0.input_layernorm.weight", &[h], 307, 0.1);
+    dfx.bf16("layers.0.post_attention_layernorm.weight", &[h], 308, 0.1);
+    dfx.bf16("layers.0.attention_conv.base_kernel", &[2, ks, h], 309, 0.1);
+    dfx.bf16("layers.0.attention_conv.kernel_projection.weight", &[2 * ks * h / gs, h], 310, 0.1);
+    dfx.bf16("layers.0.mlp_conv.base_kernel", &[2, ks, h], 311, 0.1);
+    dfx.bf16("layers.0.mlp_conv.kernel_projection.weight", &[2 * ks * h / gs, h], 312, 0.1);
+    dfx.bf16("layers.0.self_attn.q_proj.weight", &[128, h], 313, 0.1);
+    dfx.bf16("layers.0.self_attn.k_proj.weight", &[128, h], 314, 0.1);
+    dfx.bf16("layers.0.self_attn.v_proj.weight", &[128, h], 315, 0.1);
+    dfx.bf16("layers.0.self_attn.o_proj.weight", &[h, 128], 316, 0.1);
+    dfx.bf16("layers.0.self_attn.q_norm.weight", &[64], 317, 0.1);
+    dfx.bf16("layers.0.self_attn.k_norm.weight", &[64], 318, 0.1);
+    dfx.bf16("layers.0.mlp.gate_proj.weight", &[256, h], 319, 0.1);
+    dfx.bf16("layers.0.mlp.up_proj.weight", &[256, h], 320, 0.1);
+    dfx.bf16("layers.0.mlp.down_proj.weight", &[h, 256], 321, 0.1);
+    dfx.write(&draft_dir, &df_cfg);
+
+    let mut target = unsafe { Checkpoint::open(&target_dir.0) }.unwrap();
+    target.set_shared_cache_bytes(64 << 20);
+    let draft = unsafe { DFlash2::open(&draft_dir.0, &target) }.unwrap();
+
+    // 1) Long (>16 token) prefill exercises ops_prefill_u56_nax and matches serial step-by-step decode.
+    let long_prompt: Vec<u32> = (0..20).map(|i| ((i * 5 + 3) % vocab) as u32).collect();
+    let mut dec_pf = target.decoder().unwrap();
+    let pf_tok = dec_pf.greedy(&long_prompt).unwrap();
+    let mut dec_ser = target.decoder().unwrap();
+    let mut ser_tok = 0;
+    for &t in &long_prompt {
+        ser_tok = dec_ser.greedy(&[t]).unwrap();
+    }
+    assert_eq!(pf_tok, ser_tok, "oQ4e 5/6-bit NAX prefill diverged from serial step");
+
+    // 2) Concurrent cc=4 batched decode matches independent serial decoders and collapses Metal waits.
+    let prompts: Vec<Vec<u32>> = (0..4)
+        .map(|s| vec![2, 4, 6, 8, 10, 12, (s * 7 + 3) as u32, (s * 7 + 5) as u32])
+        .collect();
+    let mut serial_expected = Vec::new();
+    for p in &prompts {
+        let mut dec = target.decoder().unwrap();
+        let mut tok = dec.greedy(p).unwrap();
+        let mut out = vec![tok];
+        for _ in 0..9 {
+            tok = dec.greedy(&[tok]).unwrap();
+            out.push(tok);
+        }
+        serial_expected.push(out);
+    }
+
+    let waits_before = target.metal_waits();
+    let mut sched_cc4 = Scheduler::new(&target, 4, 256).unwrap();
+    for (i, p) in prompts.iter().enumerate() {
+        sched_cc4.submit(&format!("cc4-{i}"), p.clone(), 10).unwrap();
+    }
+    let mut cc4_events = Vec::new();
+    while !sched_cc4.is_empty() {
+        cc4_events.extend(sched_cc4.tick().unwrap());
+    }
+    let waits_cc4 = target.metal_waits() - waits_before;
+    assert!(cc4_events.iter().all(|e| e.error.is_none()));
+    assert!(
+        waits_cc4 <= 24,
+        "expected cross-request batched decode to collapse Metal waits, got {waits_cc4}"
+    );
+    for (i, exp) in serial_expected.iter().enumerate() {
+        let id = format!("cc4-{i}");
+        let got: Vec<u32> = cc4_events.iter().filter(|e| e.id == id).filter_map(|e| e.token).collect();
+        assert_eq!(&got, exp, "cc=4 batched decode seq {i} mismatch");
+    }
+
+    // 3) DFlash2 (block_size=16 config + 6-bit lm_head) at cc=2 exercises batched verify & 5/6-bit head.
+    let mut sched_df = Scheduler::with_dflash2(&target, &draft, 2, 256, 7).unwrap();
+    sched_df.submit("df-0", prompts[0].clone(), 10).unwrap();
+    sched_df.submit("df-1", prompts[1].clone(), 10).unwrap();
+    let mut df_events = Vec::new();
+    while !sched_df.is_empty() {
+        df_events.extend(sched_df.tick().unwrap());
+    }
+    assert!(df_events.iter().all(|e| e.error.is_none()));
+    for (i, id) in ["df-0", "df-1"].iter().enumerate() {
+        let got: Vec<u32> = df_events.iter().filter(|e| e.id == *id).filter_map(|e| e.token).collect();
+        assert_eq!(&got, &serial_expected[i], "oQ4e DFlash2 cc=2 seq {i} mismatch");
+    }
+    assert!(sched_df.draft_stats().verified > 0);
 }

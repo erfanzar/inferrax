@@ -1123,7 +1123,12 @@ impl<'a> Scheduler<'a> {
                                             }
                                         }
                                     } else {
-                                        match df.propose(session, self.checkpoint, &self.head, anchor, cap) {
+                                        let eff_cap = if self.checkpoint.is_muse_glimmer() && seq_count >= 2 {
+                                            cap.min((16 / seq_count).saturating_sub(1).max(1))
+                                        } else {
+                                            cap
+                                        };
+                                        match df.propose(session, self.checkpoint, &self.head, anchor, eff_cap) {
                                             Ok(toks) => {
                                                 drafts.extend(
                                                     toks.into_iter()

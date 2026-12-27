@@ -431,6 +431,7 @@ pub struct DFlash2 {
     softcap: f32,
     softcap_after: bool,
     is_inkling_target: bool,
+    is_flat_dense_target: bool,
     _file: File,
     mmap: Mmap,
     prefetched_pages: RefCell<Vec<u64>>,
@@ -459,6 +460,7 @@ struct DepthModel {
     v0_ms: f32,
     v1_ms: f32,
     smooth_curve: bool,
+    flat_dense: bool,
     // Damped sufficient statistics for EWLS fit of verify_ms ~ v0 + v1 * j.
     s_w: f32,
     s_j: f32,
@@ -474,21 +476,24 @@ struct DepthModel {
 }
 
 impl DepthModel {
-    fn new(weight_bits: u32, smooth_curve: bool) -> Self {
+    fn new(weight_bits: u32, smooth_curve: bool, flat_dense: bool) -> Self {
         let init_draft = match weight_bits {
-            4 => 0.85f32,
-            8 => 1.10f32,
-            _ => 1.65f32,
+            4 => if flat_dense { 5.5f32 } else { 0.85f32 },
+            8 => if flat_dense { 6.5f32 } else { 1.10f32 },
+            _ => if flat_dense { 8.0f32 } else { 1.65f32 },
         };
-        // Weak prior centered on Apple Silicon Metal 4.1 MoE verify curve.
-        // Low prior weight (w=1.0) lets real target measurements dominate within ~3 rounds.
-        let (v0, v1) = if smooth_curve {
+        // Weak prior centered on target verify curve.
+        // Dense flat-NAX targets (Muse Glimmer 30B) have nearly flat M=6..16 verify (~56 + 0.65*j ms);
+        // MoE targets have steeper per-token expert activation cost.
+        let (v0, v1) = if flat_dense {
+            (56.0f32, 0.65f32)
+        } else if smooth_curve {
             (12.0f32, 2.0f32)
         } else {
             (6.1f32, 0.98f32)
         };
         let w = 1.0f32;
-        let j_mean = 3.0f32;
+        let j_mean = if flat_dense { 8.0f32 } else { 3.0f32 };
         let j_var = 4.0f32;
         let s_j = w * j_mean;
         let s_j2 = w * (j_mean * j_mean + j_var);
@@ -497,7 +502,8 @@ impl DepthModel {
         Self {
             v0_ms: v0,
             v1_ms: v1,
-            smooth_curve,
+            smooth_curve: smooth_curve || flat_dense,
+            flat_dense,
             s_w: w,
             s_j,
             s_j2,
@@ -505,7 +511,7 @@ impl DepthModel {
             s_jy,
             ema_v: [0.0; 16],
             seen_v: [0.0; 16],
-            ema_toks: if smooth_curve { 4.2 } else { 3.3 },
+            ema_toks: if flat_dense { 5.5 } else if smooth_curve { 4.2 } else { 3.3 },
             ema_ms: init_draft + v0 + v1 * 7.0,
             last_draft_ms: init_draft,
             rounds: 0,
@@ -546,7 +552,13 @@ impl DepthModel {
                 }
             }
             if let Some(k) = best_k {
-                let slope = if self.smooth_curve { self.v1_ms.clamp(0.4, 5.0) } else { 0.78 };
+                let slope = if self.flat_dense {
+                    self.v1_ms.clamp(0.15, 1.5)
+                } else if self.smooth_curve {
+                    self.v1_ms.clamp(0.4, 5.0)
+                } else {
+                    0.78
+                };
                 let delta = slope * (j as f32 - k as f32);
                 let anchored = (self.ema_v[k] + delta).max(self.v0_ms);
                 let alpha = self.seen_v[k] / (self.seen_v[k] + 2.5);
@@ -587,7 +599,7 @@ impl DepthModel {
                     let v1 = (self.s_w * self.s_jy - self.s_j * self.s_y) / det;
                     if v0.is_finite() && v1.is_finite() {
                         self.v0_ms = v0.clamp(0.5, 250.0);
-                        self.v1_ms = v1.clamp(0.02, 25.0);
+                        self.v1_ms = v1.clamp(0.02, if self.flat_dense { 1.8 } else { 25.0 });
                     }
                 }
             }
@@ -1021,6 +1033,7 @@ impl DFlash2 {
                 .get("model_type")
                 .and_then(Value::as_str)
                 .is_some_and(|t| t.starts_with("inkling2"));
+        let is_flat_dense_target = target.is_muse_glimmer();
         if hidden != target_hidden || vocab_size != target_vocab {
             return Err(format!(
                 "DFlash2 mismatch with target: hidden {hidden} vs {target_hidden}, vocab {vocab_size} vs {target_vocab}"
@@ -1226,6 +1239,7 @@ impl DFlash2 {
             softcap,
             softcap_after,
             is_inkling_target,
+            is_flat_dense_target,
             _file: file,
             prefetched_pages: RefCell::new(vec![0u64; mmap.len().div_ceil(16_384).div_ceil(64)]),
             mmap,
@@ -1359,7 +1373,7 @@ impl DFlash2 {
                 }
                 m
             }
-            None => DepthModel::new(self.cfg.weight_bits, self.is_inkling_target),
+            None => DepthModel::new(self.cfg.weight_bits, self.is_inkling_target, self.is_flat_dense_target),
         };
         Ok(Session {
             state,
@@ -3598,7 +3612,7 @@ mod tests {
 
     #[test]
     fn depth_model_learns_slope_and_clips_by_dinkelbach() {
-        let mut model = DepthModel::new(4, false);
+        let mut model = DepthModel::new(4, false, false);
         // Feed a synthetic linear verify curve v(j) = 4.0 + 1.5 * j plus cold-miss outliers.
         for step in 0..40 {
             let j = step % 6;
