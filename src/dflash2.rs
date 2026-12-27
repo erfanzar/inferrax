@@ -950,13 +950,16 @@ impl DFlash2 {
         let nk = req_u32(&cfg, "num_key_value_heads")?;
         let hd = req_u32(&cfg, "head_dim")?;
         let vocab_size = req_usize(&cfg, "vocab_size")?;
-        let block_size = dflash
+        let raw_block_size = dflash
             .get("block_size")
             .or_else(|| cfg.get("block_size"))
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok())
-            .filter(|&n| (2..=8).contains(&n))
-            .ok_or("DFlash2 block_size must be in 2..=8")?;
+            .filter(|&n| (2..=16).contains(&n))
+            .ok_or("DFlash2 block_size must be in 2..=16")?;
+        // Metal DFlash2 kernels use DFlashChunk = 8 (up to 7 linear drafts or 15-node trees);
+        // masked-diffusion models trained with block_size = 16 dynamically run at block_len <= 8.
+        let block_size = raw_block_size.min(8);
         let window = cfg
             .get("sliding_window")
             .and_then(Value::as_u64)
