@@ -309,7 +309,6 @@ struct MgScratch {
     attn_gate: OpsBuffer,
     attn_out: OpsBuffer,
     o_out: OpsBuffer,
-    post_buf: OpsBuffer,
     mlp_gate: OpsBuffer,
     mlp_up: OpsBuffer,
     mlp_act: OpsBuffer,
@@ -348,7 +347,6 @@ impl MgScratch {
             attn_gate: OpsBuffer::new(gpu, cap * q_dim * 4, false)?,
             attn_out: OpsBuffer::new(gpu, cap * q_dim * 4, false)?,
             o_out: OpsBuffer::new(gpu, cap * h * 4, false)?,
-            post_buf: OpsBuffer::new(gpu, cap * h * 4, false)?,
             mlp_gate: OpsBuffer::new(gpu, cap * inter * 4, false)?,
             mlp_up: OpsBuffer::new(gpu, cap * inter * 4, false)?,
             mlp_act: OpsBuffer::new(gpu, cap * inter * 4, false)?,
@@ -389,7 +387,6 @@ impl MgScratch {
         self.attn_gate = OpsBuffer::new(gpu, next * q_dim * 4, false)?;
         self.attn_out = OpsBuffer::new(gpu, next * q_dim * 4, false)?;
         self.o_out = OpsBuffer::new(gpu, next * h * 4, false)?;
-        self.post_buf = OpsBuffer::new(gpu, next * h * 4, false)?;
         self.mlp_gate = OpsBuffer::new(gpu, next * inter * 4, false)?;
         self.mlp_up = OpsBuffer::new(gpu, next * inter * 4, false)?;
         self.mlp_act = OpsBuffer::new(gpu, next * inter * 4, false)?;
@@ -863,6 +860,7 @@ impl MuseGlimmer {
         self.encode_pending_tree_accept();
 
         let use_nax = count > 16;
+        let use_xh_fused = count >= 2 && !use_nax;
         let xh = self.scratch.x_h.as_buf();
         let xs = self.scratch.x_sum.as_buf();
         let attn_scale = (self.cfg.hd as f32).sqrt().recip();
@@ -879,24 +877,28 @@ impl MuseGlimmer {
             0.0,
         );
 
-        // 2) Transformer layers
-        for (l, (layer, lc)) in self.layers.iter().zip(&self.caches).enumerate() {
-            // Input unit-offset RMSNorm: `(1 + gamma) * rms_norm(x_cur)`
+        // Layer 0 input unit-offset RMSNorm (subsequent layers are fused into the previous layer's post-FF sandwich).
+        if let Some(layer0) = self.layers.first() {
             self.tape.rms_norm(
                 self.scratch.x_cur.as_buf(),
                 None,
-                Some(layer.input_norm.as_buf()),
+                Some(layer0.input_norm.as_buf()),
                 self.scratch.x_norm.as_buf(),
                 count,
                 h,
                 self.cfg.rms_eps,
                 1.0,
             );
+        }
 
+        // 2) Transformer layers
+        let n_layers = self.layers.len();
+        for (l, (layer, lc)) in self.layers.iter().zip(&self.caches).enumerate() {
+            let qkv_xh_prepped = l > 0 && use_xh_fused;
             if use_nax {
                 self.tape.prep_half_sum(self.scratch.x_norm.as_buf(), xh, xs, count, h);
             }
-            self.tape.project_multi(
+            self.tape.project_multi_with_prepped_xh(
                 &[
                     (layer.q_proj, self.scratch.attn_q.as_buf()),
                     (layer.k_proj, self.scratch.attn_k.as_buf()),
@@ -908,6 +910,7 @@ impl MuseGlimmer {
                 xs,
                 count,
                 use_nax,
+                qkv_xh_prepped,
             );
 
             // Unweighted QK RMSNorm + Q scale (`qk_scale_factor`) + conditional NeoX RoPE (`theta > 0`) / NoPE (`theta == 0`)
@@ -997,25 +1000,19 @@ impl MuseGlimmer {
                 use_nax,
             );
 
-            // Post-attention unit-offset sandwich norm + fused residual add & pre-FF unit-offset norm
-            self.tape.rms_norm(
+            // Fused post-attention unit-offset sandwich norm + residual add + pre-FF unit-offset norm (+ FP16 x_h)
+            self.tape.sandwich_norm_resid(
                 self.scratch.o_out.as_buf(),
-                None,
-                Some(layer.post_attn_norm.as_buf()),
-                self.scratch.post_buf.as_buf(),
+                self.scratch.x_cur.as_buf(),
+                layer.post_attn_norm.as_buf(),
+                Some(layer.pre_ff_norm.as_buf()),
+                Some(self.scratch.x_norm.as_buf()),
+                use_xh_fused.then_some(xh),
                 count,
                 h,
                 self.cfg.post_norm_eps,
-                1.0,
-            );
-            self.tape.rms_norm(
-                self.scratch.post_buf.as_buf(),
-                Some(self.scratch.x_cur.as_buf()),
-                Some(layer.pre_ff_norm.as_buf()),
-                self.scratch.x_norm.as_buf(),
-                count,
-                h,
                 self.cfg.rms_eps,
+                1.0,
                 1.0,
             );
 
@@ -1023,7 +1020,7 @@ impl MuseGlimmer {
             if use_nax {
                 self.tape.prep_half_sum(self.scratch.x_norm.as_buf(), xh, xs, count, h);
             }
-            self.tape.project_multi(
+            self.tape.project_multi_with_prepped_xh(
                 &[
                     (layer.mlp_gate_proj, self.scratch.mlp_gate.as_buf()),
                     (layer.mlp_up_proj, self.scratch.mlp_up.as_buf()),
@@ -1033,17 +1030,19 @@ impl MuseGlimmer {
                 xs,
                 count,
                 use_nax,
+                use_xh_fused,
             );
-            self.tape.swiglu_mul(
+            self.tape.swiglu_mul_xh(
                 self.scratch.mlp_gate.as_buf(),
                 self.scratch.mlp_up.as_buf(),
                 self.scratch.mlp_act.as_buf(),
+                use_xh_fused.then_some(xh),
                 count * inter,
             );
             if use_nax {
                 self.tape.prep_half_sum(self.scratch.mlp_act.as_buf(), xh, xs, count, inter);
             }
-            self.tape.project(
+            self.tape.project_with_prepped_xh(
                 layer.mlp_down_proj,
                 self.scratch.mlp_act.as_buf(),
                 xh,
@@ -1051,23 +1050,24 @@ impl MuseGlimmer {
                 self.scratch.mlp_down.as_buf(),
                 count,
                 use_nax,
+                use_xh_fused,
             );
 
-            // Post-FF unit-offset sandwich norm + residual add
-            self.tape.rms_norm(
+            // Fused post-FF unit-offset sandwich norm + residual add (+ next layer's input norm & FP16 x_h)
+            let next_in_norm = (l + 1 < n_layers).then(|| self.layers[l + 1].input_norm.as_buf());
+            self.tape.sandwich_norm_resid(
                 self.scratch.mlp_down.as_buf(),
-                None,
-                Some(layer.post_ff_norm.as_buf()),
-                self.scratch.post_buf.as_buf(),
+                self.scratch.x_cur.as_buf(),
+                layer.post_ff_norm.as_buf(),
+                next_in_norm,
+                next_in_norm.map(|_| self.scratch.x_norm.as_buf()),
+                (next_in_norm.is_some() && use_xh_fused).then_some(xh),
                 count,
                 h,
                 self.cfg.post_norm_eps,
+                self.cfg.rms_eps,
                 1.0,
-            );
-            self.tape.add_resid(
-                self.scratch.x_cur.as_buf(),
-                self.scratch.post_buf.as_buf(),
-                count * h,
+                1.0,
             );
 
             // Optional DFlash2 target-layer hidden state capture

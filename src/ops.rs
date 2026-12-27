@@ -282,6 +282,19 @@ pub(crate) struct OpsBatchHeadParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub(crate) struct OpsSandwichNormParams {
+    pub count: u32,
+    pub dim: u32,
+    pub has_pre: u32,
+    pub write_xh: u32,
+    pub post_eps: f32,
+    pub pre_eps: f32,
+    pub post_offset: f32,
+    pub pre_offset: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct OpsDsparkStepParams {
     pub step: u32,
     pub rank: u32,
@@ -377,6 +390,7 @@ pub(crate) union OpsParamsUnion {
     pub batch_head: OpsBatchHeadParams,
     pub dspark: OpsDsparkStepParams,
     pub tree_kv: OpsTreeKvParams,
+    pub sandwich: OpsSandwichNormParams,
 }
 
 #[repr(C)]
@@ -425,6 +439,7 @@ const OP_DSPARK_STEP: u32 = 29;
 const OP_TREE_ACCEPT_KV: u32 = 30;
 const OP_CONV_HIST_RESTORE_BATCH: u32 = 31;
 const OP_TREE_ACCEPT_KV_BATCH: u32 = 32;
+const OP_SANDWICH_NORM_RESID: u32 = 33;
 
 unsafe extern "C" {
     fn emlx_ops_buf_new(handle: *mut c_void, bytes: usize, shared: bool) -> *mut c_void;
@@ -1002,17 +1017,31 @@ impl OpsTape {
         count: usize,
         use_nax: bool,
     ) {
+        self.project_multi_with_prepped_xh(items, x_f32, x_h, x_sum, count, use_nax, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_multi_with_prepped_xh(
+        &mut self,
+        items: &[(NativeProjection, OpsBuf)],
+        x_f32: OpsBuf,
+        x_h: OpsBuf,
+        x_sum: OpsBuf,
+        count: usize,
+        use_nax: bool,
+        xh_prepped: bool,
+    ) {
         if items.is_empty() {
             return;
         }
         if items.len() == 1 {
-            self.project(items[0].0, x_f32, x_h, x_sum, items[0].1, count, use_nax);
+            self.project_with_prepped_xh(items[0].0, x_f32, x_h, x_sum, items[0].1, count, use_nax, xh_prepped);
             return;
         }
         for chunk in items.chunks(6) {
             let start = self.extra_projs.len();
             let mut c = Self::blank(OP_PROJECT_MULTI);
-            c.flags = u32::from(use_nax);
+            c.flags = u32::from(use_nax) | (u32::from(xh_prepped) << 5);
             c.count = count as u32;
             c.aux_u32 = ((start as u32) << 8) | (chunk.len() as u32);
             c.b[0] = x_f32;
@@ -1771,11 +1800,66 @@ impl OpsTape {
 
     /// Vectorized `silu(gate) * up` (`total_elems` must be a multiple of 4).
     pub fn swiglu_mul(&mut self, gate: OpsBuf, up: OpsBuf, out: OpsBuf, total_elems: usize) {
+        self.swiglu_mul_xh(gate, up, out, None, total_elems);
+    }
+
+    /// Vectorized `silu(gate) * up` with optional simultaneous FP16 `out_h` write.
+    pub fn swiglu_mul_xh(
+        &mut self,
+        gate: OpsBuf,
+        up: OpsBuf,
+        out: OpsBuf,
+        out_h: Option<OpsBuf>,
+        total_elems: usize,
+    ) {
         let mut c = Self::blank(OP_SWIGLU_MUL);
+        c.flags = u32::from(out_h.is_some());
         c.count = (total_elems >> 2) as u32;
         c.b[0] = gate;
         c.b[1] = up;
         c.b[2] = out;
+        c.b[3] = out_h.unwrap_or(OpsBuf::NULL);
+        self.cmds.push(c);
+    }
+
+    /// Fused post-RMSNorm + in-place residual add + optional next pre-RMSNorm (+ optional FP16 x_h).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sandwich_norm_resid(
+        &mut self,
+        proj_out: OpsBuf,
+        x_cur: OpsBuf,
+        post_gamma: OpsBuf,
+        pre_gamma: Option<OpsBuf>,
+        next_out: Option<OpsBuf>,
+        next_xh: Option<OpsBuf>,
+        count: usize,
+        dim: usize,
+        post_eps: f32,
+        pre_eps: f32,
+        post_offset: f32,
+        pre_offset: f32,
+    ) {
+        let has_pre = pre_gamma.is_some() && next_out.is_some();
+        let write_xh = has_pre && next_xh.is_some();
+        let mut c = Self::blank(OP_SANDWICH_NORM_RESID);
+        c.b[0] = proj_out;
+        c.b[1] = x_cur;
+        c.b[2] = post_gamma;
+        c.b[3] = pre_gamma.unwrap_or(OpsBuf::NULL);
+        c.b[4] = next_out.unwrap_or(OpsBuf::NULL);
+        c.b[5] = next_xh.unwrap_or(OpsBuf::NULL);
+        c.p = OpsParamsUnion {
+            sandwich: OpsSandwichNormParams {
+                count: count as u32,
+                dim: dim as u32,
+                has_pre: u32::from(has_pre),
+                write_xh: u32::from(write_xh),
+                post_eps,
+                pre_eps,
+                post_offset,
+                pre_offset,
+            },
+        };
         self.cmds.push(c);
     }
 
@@ -1950,7 +2034,35 @@ impl OpsTape {
         softcap: f32,
         n_tiles_stride: usize,
     ) {
+        self.lm_head_batch_scaled_xh(
+            proj, x_f32, x_h, x_sum, win_ids, win_vals, logits_f16, logits_fallback,
+            count, cols, vocab, unpadded_vocab, write_f16, logit_scale, softcap, n_tiles_stride, false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lm_head_batch_scaled_xh(
+        &mut self,
+        proj: NativeProjection,
+        x_f32: OpsBuf,
+        x_h: OpsBuf,
+        x_sum: OpsBuf,
+        win_ids: Option<OpsBuf>,
+        win_vals: Option<OpsBuf>,
+        logits_f16: Option<OpsBuf>,
+        logits_fallback: OpsBuf,
+        count: usize,
+        cols: usize,
+        vocab: usize,
+        unpadded_vocab: usize,
+        write_f16: bool,
+        logit_scale: f32,
+        softcap: f32,
+        n_tiles_stride: usize,
+        xh_prepped: bool,
+    ) {
         let mut c = Self::blank(OP_LM_HEAD_BATCH);
+        c.flags = u32::from(xh_prepped) << 5;
         c.proj = proj;
         c.b[0] = x_f32;
         c.b[1] = x_h;

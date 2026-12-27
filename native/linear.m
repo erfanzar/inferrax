@@ -184,6 +184,7 @@ static void report(char *error, size_t capacity, NSString *message) {
     id<MTLComputePipelineState> u4_nax_multi_64;
     id<MTLComputePipelineState> u4_nax_multi_reduce;
     id<MTLComputePipelineState> u4_nax_half_128;
+    id<MTLComputePipelineState> u56_nax_half_16x32;
     id<MTLComputePipelineState> u4_nax_xsum_h;
     id<MTLComputePipelineState> u4_nax_half_128_xsum;
     id<MTLComputePipelineState> u4_nax_multi_half_128_xsum;
@@ -538,6 +539,8 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
                     linear->u4_nax_multi_reduce = [device newComputePipelineStateWithFunction:fn error:nil];
                 if ((fn = [naxLib newFunctionWithName:@"u4_nax_half_128"]))
                     linear->u4_nax_half_128 = [device newComputePipelineStateWithFunction:fn error:nil];
+                if ((fn = [naxLib newFunctionWithName:@"ops_affine56_dflash_head_16x32"]))
+                    linear->u56_nax_half_16x32 = [device newComputePipelineStateWithFunction:fn error:nil];
                 if ((fn = [naxLib newFunctionWithName:@"u4_nax_xsum_h"]))
                     linear->u4_nax_xsum_h = [device newComputePipelineStateWithFunction:fn error:nil];
                 if ((fn = [naxLib newFunctionWithName:@"u4_nax_half_128_xsum"]))

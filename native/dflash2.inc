@@ -636,6 +636,25 @@ static void encode_dflash_head(EmlxLinear *linear, id<MTLComputeCommandEncoder> 
            threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         return;
     }
+    bool packed56 = slice.direct && drafts >= 2 && drafts <= 16 && s.quant_fmt == 0u &&
+        (s.bits == 5 || s.bits == 6) && s.format == 2 && s.group == 64 && s.cols % 64 == 0 &&
+        count > 0;
+    if (packed56 && linear->u56_nax_half_16x32) {
+        id<MTLBuffer> weights = (__bridge id<MTLBuffer>)lm_head->packed;
+        struct { uint32_t M, N, K, bits; } np = {
+            (uint32_t)drafts, (uint32_t)count, s.cols, (uint32_t)s.bits
+        };
+        [encoder setComputePipelineState:linear->u56_nax_half_16x32];
+        [encoder setBuffer:x_h_buf offset:x_h_off atIndex:0];
+        [encoder setBuffer:weights offset:slice.weights atIndex:1];
+        [encoder setBuffer:weights offset:slice.scales atIndex:2];
+        [encoder setBuffer:weights offset:slice.biases atIndex:3];
+        [encoder setBuffer:linear->staging offset:slice.result atIndex:4];
+        [encoder setBytes:&np length:sizeof(np) atIndex:5];
+        [encoder dispatchThreadgroups:MTLSizeMake((count + 31) / 32, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
     project(linear, encoder, lm_head, slice, 0, count, drafts);
 }
 
