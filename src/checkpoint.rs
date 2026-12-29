@@ -2658,6 +2658,7 @@ impl Checkpoint {
 
     /// Non-blocking prefetch of missing planes for a 3-plane MoE layer into the
     /// background reader pool, overlapping NVMe reads with GPU execution of hits.
+    /// The GPU may be using planes of the pinned layer, so they never make room.
     pub(crate) fn prefetch_experts_3(
         &self,
         switch_names: &[String; 3],
@@ -2665,7 +2666,7 @@ impl Checkpoint {
         expected_bytes: [u32; 3],
     ) -> Result<(), String> {
         let Some(cache) = &self.experts else { return Ok(()) };
-        let missing: Vec<(usize, usize)> = {
+        let (missing, mut room) = {
             let ro = cache.borrow();
             if !ro.slab_enabled() {
                 return Ok(());
@@ -2685,9 +2686,12 @@ impl Checkpoint {
                     }
                 }
             }
-            out
+            let bytes = out.iter().map(|&(j, _)| expected_bytes[j] as usize).sum();
+            (out, ro.room_beside_pin(bytes))
         };
         for &(j, id) in missing.iter().take(768) {
+            let Some(left) = room.checked_sub(expected_bytes[j] as usize) else { break };
+            room = left;
             self.prefetch_expert(&switch_names[j], id)?;
         }
         Ok(())

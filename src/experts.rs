@@ -690,6 +690,23 @@ impl ExpertCache {
         best.0
     }
 
+    /// The bytes, up to `enough`, that can be read before a plane of the pinned layer has to go.
+    pub(crate) fn room_beside_pin(&self, enough: usize) -> usize {
+        let pin = self.pinned_prefix.as_deref();
+        let mut room = self.budget.saturating_sub(self.reserved);
+        for queue in &self.queues {
+            let mut cur = queue.head;
+            while cur != LRU_NONE && room < enough {
+                let slot = cur as usize;
+                cur = self.lru[slot].next;
+                if self.entries[slot].as_ref().is_some_and(|entry| pin.is_none_or(|pin| !entry.key.starts_with(pin))) {
+                    room = room.saturating_add(self.lru[slot].bytes);
+                }
+            }
+        }
+        room.min(enough)
+    }
+
     fn drain_returned(&mut self) {
         if let Ok(mut returned) = self.free_return.lock() {
             for (slab_id, off, len) in returned.drain(..) {
@@ -2375,5 +2392,19 @@ mod tests {
             assert!(cache.reserved <= cache.budget, "reserved {} exceeded budget {}", cache.reserved, cache.budget);
         }
         assert!(cache.slab_enabled());
+    }
+
+    #[test]
+    fn only_planes_outside_the_pinned_layer_make_room() {
+        let mut cache = ExpertCache::new(vec![input(&[7u8; 64])], 20).unwrap();
+        for (layer, id) in [(0, 0), (1, 0), (1, 1)] {
+            cache.prefetch(&format!("layers.{layer}.gate"), id, vec![(0, 0..4)]).unwrap();
+            cache.get(&format!("layers.{layer}.gate"), id).unwrap().unwrap();
+        }
+        // 8 bytes are free, and each of the three planes takes 4.
+        for (pin, room) in [(None, 20), (Some("layers.0."), 16), (Some("layers.1."), 12)] {
+            cache.set_pinned_prefix(pin);
+            assert_eq!((cache.room_beside_pin(100), cache.room_beside_pin(6)), (room, 6), "{pin:?}");
+        }
     }
 }
