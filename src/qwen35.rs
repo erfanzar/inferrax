@@ -63,6 +63,7 @@ struct Q35RunConfig {
     final_norm_buf: *mut c_void,
     final_norm_off: u32,
     do_greedy: u32,
+    all_hidden: u32,
     rope_delta: i32,
     mrope_pos: *const u32,
     mrope_axis_lo: u64,
@@ -430,6 +431,7 @@ impl GpuQwen35 {
         start_pos: usize,
         emit_greedy: bool,
         mm: Option<&PromptMultimodal>,
+        mut all_rows: Option<&mut Vec<f32>>,
     ) -> Result<(Vec<f32>, Option<u32>), String> {
         let gpu = c.gpu()?;
         let hidden = self.hidden;
@@ -529,11 +531,22 @@ impl GpuQwen35 {
                 final_norm_buf: self.final_norm_buf.handle.as_ptr(),
                 final_norm_off: 0,
                 do_greedy: u32::from(is_last && emit_greedy),
+                all_hidden: u32::from(all_rows.is_some()),
                 rope_delta: self.rope_delta,
                 mrope_pos: slab_mrope.as_ref().map_or(ptr::null(), |(v, _)| v.as_ptr()),
                 mrope_axis_lo: slab_mrope.as_ref().map_or(0, |(_, b)| b[0]),
                 mrope_axis_hi: slab_mrope.as_ref().map_or(0, |(_, b)| b[1]),
                 lm_head,
+            };
+
+            let hidden_out = match all_rows.as_deref_mut() {
+                Some(rows) => {
+                    let start = rows.len();
+                    rows.resize(start + take * hidden, 0.0);
+                    rows[start..].as_mut_ptr()
+                }
+                None if is_last && !emit_greedy => last_hidden.as_mut_ptr(),
+                None => ptr::null_mut(),
             };
 
             let mut error = [0u8; 4096];
@@ -545,7 +558,7 @@ impl GpuQwen35 {
                     descs.len(),
                     self.x_scratch.as_ptr(),
                     take,
-                    if is_last && !emit_greedy { last_hidden.as_mut_ptr() } else { ptr::null_mut() },
+                    hidden_out,
                     if is_last && emit_greedy { &mut greedy_tok } else { ptr::null_mut() },
                     error.as_mut_ptr().cast(),
                     error.len(),
@@ -704,7 +717,7 @@ impl Qwen35 {
         mm: Option<&PromptMultimodal>,
     ) -> Result<(Vec<f32>, Option<u32>), String> {
         if let Some(gpu) = &mut self.gpu {
-            let res = gpu.forward_chunk(c, tokens, start_pos, emit_greedy, mm)?;
+            let res = gpu.forward_chunk(c, tokens, start_pos, emit_greedy, mm, None)?;
             self.rope_delta = gpu.rope_delta;
             return Ok(res);
         }
@@ -725,6 +738,31 @@ impl Qwen35 {
             }
         }
         Ok((hidden, None))
+    }
+
+    /// Final normalized state of every token of a chunk that starts at `start_pos`,
+    /// `tokens.len() * width` values, for heads that read the sequence.
+    pub(crate) fn hidden_states(
+        &mut self,
+        c: &Checkpoint,
+        tokens: &[u32],
+        start_pos: usize,
+        mm: Option<&PromptMultimodal>,
+    ) -> Result<Vec<f32>, String> {
+        let mut rows = Vec::with_capacity(tokens.len() * self.width);
+        if let Some(gpu) = &mut self.gpu {
+            gpu.forward_chunk(c, tokens, start_pos, false, mm, Some(&mut rows))?;
+            self.rope_delta = gpu.rope_delta;
+            return Ok(rows);
+        }
+        for (i, &tok) in tokens.iter().enumerate() {
+            let pos = start_pos + i;
+            let x_override = mm.and_then(|m| m.embed_at(pos));
+            let mrope = mm.and_then(|m| (!m.is_empty()).then(|| (m.mrope_at(pos), m.axis_bits)));
+            rows.extend(self.forward_with_embed(c, tok, pos, x_override, mrope)
+                .map_err(|e| format!("position {pos}: {e}"))?);
+        }
+        Ok(rows)
     }
 
     fn forward_with_embed(

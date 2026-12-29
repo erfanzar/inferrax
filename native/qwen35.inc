@@ -146,6 +146,7 @@ typedef struct {
     void *final_norm_buf;
     uint32_t final_norm_off;
     uint32_t do_greedy;
+    uint32_t all_hidden;
     int32_t rope_delta;
     const uint32_t *mrope_pos;
     uint64_t mrope_axis_lo;
@@ -1265,15 +1266,17 @@ bool emlx_qwen35_forward(void *handle,
 
         // Fused (x[last] += last_mlp_out) + Final RMSNorm (+ Hadamard for greedy lm_head!)
         size_t vocab_tiles = (cfg->vocab + 511u) / 512u;
+        // `all_hidden` returns every row through last_hidden_out (prefill-only heads).
+        uint32_t out_rows = cfg->all_hidden ? (uint32_t)count : 1u;
         if (last_hidden_out || cfg->do_greedy) {
             id<MTLBuffer> fnBuf = (__bridge id<MTLBuffer>)cfg->final_norm_buf;
-            size_t last_off = (count - 1u) * hidden * sizeof(float);
+            size_t last_off = (count - out_rows) * hidden * sizeof(float);
             id<MTLBuffer> norm_dst = last_hidden_out ? a->x_stage : a->h_buf;
             bool final_fused_h = (cfg->do_greedy && use_prism);
             q35_encode_add_norm(p, encoder, a->x_buf, last_off, a->attn_out, last_off,
                                 fnBuf, cfg->final_norm_off, signsBuf, cfg->sign_off_hidden,
                                 norm_dst, a->h_rot, a->invalid_buf,
-                                (uint32_t)hidden, 1u, cfg->hadamard_block,
+                                (uint32_t)hidden, out_rows, cfg->hadamard_block,
                                 true, final_fused_h, cfg->eps, cfg->norm_offset);
             if (cfg->do_greedy) {
                 id<MTLBuffer> head_in = final_fused_h ? a->h_rot : norm_dst;
@@ -1339,7 +1342,7 @@ bool emlx_qwen35_forward(void *handle,
             return false;
         }
         if (last_hidden_out) {
-            memcpy(last_hidden_out, a->x_stage.contents, hidden * sizeof(float));
+            memcpy(last_hidden_out, a->x_stage.contents, out_rows * hidden * sizeof(float));
         }
         if (cfg->do_greedy && greedy_token_out) {
             typedef struct { uint32_t score, id; } Winner;

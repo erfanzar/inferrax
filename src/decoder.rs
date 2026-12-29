@@ -208,6 +208,32 @@ impl Decoder<'_> {
         self.multimodal = mm.filter(|m| !m.is_empty());
     }
 
+    /// Append a chunk and return the final normalized state of each of its tokens,
+    /// for heads that score instead of generating.
+    pub fn hidden_states(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        let start = self.position.ok_or("decoder state is invalid")?;
+        let end = start.saturating_add(tokens.len());
+        if tokens.is_empty() || end > self.limit {
+            return Err(format!("prompt has {end} tokens; the limit is {}", self.limit));
+        }
+        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.vocab) {
+            return Err(format!("token {t} is outside the vocabulary"));
+        }
+        let mm = self.multimodal.clone();
+        let State::Qwen35(model) = &mut self.state else {
+            return Err("hidden states are only available for Qwen3.5 backbones".into());
+        };
+        self.position = None;
+        let hidden = model.hidden_states(self.checkpoint, tokens, start, mm.as_deref())?;
+        self.position = Some(end);
+        Ok(hidden)
+    }
+
+    /// The output-embedding (lm_head) row of one token, dequantized.
+    pub fn output_row(&self, token: u32) -> Result<Vec<f32>, String> {
+        self.checkpoint.row(self.head(), token as usize)
+    }
+
     /// Effective input positions, including any tighter attention implementation limit.
     pub fn context_limit(&self) -> usize { self.limit }
 

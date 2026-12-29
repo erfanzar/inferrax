@@ -3816,6 +3816,13 @@ enum EngineMsg {
         images: Vec<Vec<u8>>,
         ack: mpsc::SyncSender<Result<Vec<EncodedImage>, String>>,
     },
+    /// One prefill through a Clef backbone followed by its decision head.
+    Decide {
+        request: Box<crate::clef::Request>,
+        encoded: Box<crate::clef::Encoded>,
+        multimodal: Option<Arc<PromptMultimodal>>,
+        ack: mpsc::SyncSender<Result<Value, String>>,
+    },
     /// Drop warm RAM prefix decoders and every persisted SSD prefix state.
     ClearCache {
         ack: mpsc::SyncSender<(usize, usize, u64)>,
@@ -3954,6 +3961,9 @@ impl EngineQueue {
                 EngineMsg::EncodeImages { ack, .. } => {
                     let _ = ack.send(Err("inference engine stopped".to_owned()));
                 }
+                EngineMsg::Decide { ack, .. } => {
+                    let _ = ack.send(Err("inference engine stopped".to_owned()));
+                }
                 EngineMsg::ClearCache { ack } => {
                     let _ = ack.send((0, 0, 0));
                 }
@@ -3971,6 +3981,9 @@ impl EngineQueue {
                     let _ = ack.send(Err("inference engine stopped".to_owned()));
                 }
                 EngineMsg::EncodeImages { ack, .. } => {
+                    let _ = ack.send(Err("inference engine stopped".to_owned()));
+                }
+                EngineMsg::Decide { ack, .. } => {
                     let _ = ack.send(Err("inference engine stopped".to_owned()));
                 }
                 EngineMsg::ClearCache { ack } => {
@@ -4028,6 +4041,8 @@ struct SharedState {
     active_single_prefill: Arc<Mutex<Option<(String, Arc<AtomicBool>)>>>,
     /// True iff the listening socket is bound strictly to a loopback address (`127.0.0.1` / `::1`).
     bound_loopback: bool,
+    /// The model is a Clef decision model: `/v1/systemone` instead of chat.
+    decision: bool,
 }
 
 impl SharedState {
@@ -4368,6 +4383,25 @@ impl Server {
                     }
                 };
 
+                let decision_head = if crate::clef::JointHead::is_present(&cfg_for_thread.model_dir) {
+                    let loaded = crate::clef::JointHead::load(&cfg_for_thread.model_dir).and_then(|head| {
+                        let cfg = model.text();
+                        let kind = cfg["model_type"].as_str().unwrap_or("");
+                        if !kind.starts_with("qwen3_5") || cfg["hidden_size"].as_u64() != Some(head.hidden_size as u64) {
+                            return Err(format!("decision head does not fit this backbone ({kind})"));
+                        }
+                        Ok(head)
+                    });
+                    match loaded {
+                        Ok(head) => Some(head),
+                        Err(e) => {
+                            let _ = init_tx.send(Err(e));
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let mut vision_encoder = VisionConfig::from_checkpoint(&model).map(VisionEncoder::new);
                 let vision_cfg_public = vision_encoder.as_ref().map(|v| v.config().clone());
                 let mut sched = match sched_res {
@@ -4462,6 +4496,7 @@ impl Server {
                     started: Instant,
                 }
                 let mut clients: HashMap<String, mpsc::Sender<TokenEvent>> = HashMap::new();
+                let mut decision_memo = None;
                 let mut pending_acks: HashMap<String, PendingAck> = HashMap::new();
                 let mut total_requests: u64 = 0;
                 let mut last_mem_sync = Instant::now();
@@ -4606,6 +4641,15 @@ impl Server {
                                 };
                                 let _ = ack.send(res);
                             }
+                            EngineMsg::Decide { request, encoded, multimodal, ack } => {
+                                let res = match decision_head.as_ref() {
+                                    Some(head) => {
+                                        crate::clef::decide(head, &model, &request, &encoded, multimodal, &mut decision_memo)
+                                    }
+                                    None => Err("loaded checkpoint has no decision head".into()),
+                                };
+                                let _ = ack.send(res);
+                            }
                             EngineMsg::Cancel { id } => {
                                 clients.remove(&id);
                                 if let Some(pa) = pending_acks.remove(&id) {
@@ -4618,6 +4662,7 @@ impl Server {
                             EngineMsg::ClearCache { ack } => {
                                 let ram = sched.prefix_cache_stats().entries;
                                 sched.clear_prefix_cache();
+                                decision_memo = None;
                                 let (files, bytes) = sched.clear_disk_cache();
                                 sync_stats(&sched, &model, clients.len(), total_requests, true);
                                 let _ = ack.send((ram, files, bytes));
@@ -4769,6 +4814,7 @@ impl Server {
             .unwrap_or(0);
 
         let shared = Arc::new(SharedState {
+            decision: crate::clef::JointHead::is_present(&config.model_dir),
             config,
             harness,
             tokenizer,
@@ -5579,6 +5625,19 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                 decoded.as_str()
             };
             write_json_response(&mut stream, 200, "OK", &model_card_json(&state, id));
+        }
+        ("POST", "/v1/systemone") => {
+            handle_systemone(&mut stream, &req.body, &state);
+        }
+        ("POST", "/v1/chat/completions" | "/chat/completions" | "/v1/responses" | "/responses"
+            | "/v1/completions" | "/completions" | "/v1/messages" | "/messages") if state.decision => {
+            openai_error(
+                &mut stream,
+                400,
+                "Bad Request",
+                "invalid_request_error",
+                "this is a decision model, not a chat model; use POST /v1/systemone",
+            );
         }
         ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => {
             handle_openai_chat(&mut stream, &req.body, &state);
@@ -6633,6 +6692,91 @@ fn apply_harness_postprocess(
 }
 
 // ---- OpenAI: POST /v1/chat/completions ----
+
+/// Jev/SystemOne `POST /v1/systemone` for Clef decision models.
+fn handle_systemone(stream: &mut TcpStream, body: &[u8], state: &SharedState) {
+    if !state.decision {
+        openai_error(stream, 400, "Bad Request", "invalid_request_error", "the loaded model is not a decision model");
+        return;
+    }
+    let started = Instant::now();
+    // The outer error is the request's fault, the inner one the engine's.
+    match run_systemone(body, state) {
+        Ok(Ok(mut answer)) => {
+            let ms = (started.elapsed().as_secs_f64() * 10_000.0).round() / 10.0;
+            answer["usage"]["latency_ms"] = json!(ms);
+            write_json_response(stream, 200, "OK", &answer);
+        }
+        Ok(Err(e)) if e.contains("inference engine stopped") => {
+            openai_error(stream, 503, "Service Unavailable", "server_error", &e);
+        }
+        Ok(Err(e)) => openai_error(stream, 500, "Internal Server Error", "server_error", &e),
+        Err(e) => openai_error(stream, 400, "Bad Request", "invalid_request_error", &e),
+    }
+}
+
+fn run_systemone(body: &[u8], state: &SharedState) -> Result<Result<Value, String>, String> {
+    let request = crate::clef::Request::parse(body)?;
+    let raw = request.images.iter().map(|image| decision_image(image)).collect::<Result<Vec<_>, _>>()?;
+    let images = state.encode_images(raw)?;
+    let mut media = Vec::new();
+    let mut spans = Vec::new();
+    let vision = state.vision_config.as_ref();
+    for image in &images {
+        let v = vision.ok_or("loaded checkpoint does not have a vision encoder")?;
+        media.push(v.vision_start_token_id);
+        spans.push(ImageSpan {
+            start: media.len(),
+            grid_thw: image.grid_thw,
+            n_tokens: image.n_tokens,
+            out_hidden: image.out_hidden,
+            hash: image.hash,
+            embeds: Arc::clone(&image.embeds),
+        });
+        media.resize(media.len() + image.n_tokens, v.image_token_id);
+        media.push(v.vision_end_token_id);
+    }
+    if !images.is_empty() {
+        media.extend(state.tokenizer.encode_plain("\n")?);
+    }
+    let max_length = crate::clef::DEFAULT_MAX_LENGTH.min(state.max_model_len);
+    let encoded = crate::clef::encode(&state.tokenizer.tokenizer, &request, &media, max_length)?;
+    let multimodal = vision.filter(|_| !spans.is_empty()).map(|v| {
+        for span in &mut spans {
+            span.start += encoded.media_offset;
+        }
+        Arc::new(PromptMultimodal::build(
+            encoded.ids.len(),
+            std::mem::take(&mut spans),
+            v.spatial_merge_size,
+            v.mrope_section,
+            v.mrope_interleaved,
+            v.rotary_pairs,
+        ))
+    });
+    let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+    state.queue.push(EngineMsg::Decide {
+        request: Box::new(request),
+        encoded: Box::new(encoded),
+        multimodal,
+        ack: ack_tx,
+    });
+    Ok(ack_rx.recv().unwrap_or_else(|_| Err("inference engine stopped".to_owned())))
+}
+
+/// A data URL or bare base64. This endpoint never reads local files or fetches URLs, so a
+/// leading `/` is base64 (every JPEG starts with `/9j/`), not a path.
+fn decision_image(image: &str) -> Result<Vec<u8>, String> {
+    let image = image.trim();
+    let input = if image.starts_with("data:") {
+        ImageInput::DataUrl(image.to_owned())
+    } else if ["file://", "http://", "https://"].iter().any(|scheme| image.starts_with(scheme)) {
+        return Err("images must be base64 or a data:image/... URL; files and links are not read".into());
+    } else {
+        ImageInput::Base64(image.to_owned())
+    };
+    input.load_bytes()
+}
 
 fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) {
     let val: Value = match serde_json::from_slice(body) {

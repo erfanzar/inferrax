@@ -1,6 +1,7 @@
 //! Inference-only text decoders and resident MoE kernels for Apple Silicon.
 
 mod checkpoint;
+pub mod clef;
 pub mod cli;
 mod decoder;
 pub mod deepseek;
