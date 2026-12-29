@@ -121,9 +121,19 @@ pub fn parse_byte_size(flag: &str, raw: &str, default_unit_mib: bool) -> Result<
         )
     };
 
-    if num_str.contains('.') {
+    let scale = |n: u64| {
+        n.checked_mul(mult)
+            .ok_or_else(|| format!("{flag} size overflows: '{raw}'"))
+    };
+    if let Some((whole, fraction)) = num_str.split_once('.') {
         if !allow_fraction || num_str.starts_with('-') {
             return Err(format!("invalid {flag} size: '{raw}'"));
+        }
+        // Keep N.0 as exact as N even when N is above f64's integer precision.
+        if fraction.bytes().all(|b| b == b'0') {
+            if let Ok(n) = whole.parse() {
+                return scale(n);
+            }
         }
         let f: f64 = num_str
             .parse()
@@ -141,8 +151,7 @@ pub fn parse_byte_size(flag: &str, raw: &str, default_unit_mib: bool) -> Result<
         let n: u64 = num_str
             .parse()
             .map_err(|_| format!("invalid {flag} size: '{raw}'"))?;
-        n.checked_mul(mult)
-            .ok_or_else(|| format!("{flag} size overflows: '{raw}'"))
+        scale(n)
     }
 }
 

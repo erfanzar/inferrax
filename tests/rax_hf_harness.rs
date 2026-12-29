@@ -1828,10 +1828,39 @@ fn companion_draft_prefers_dflash2_over_mtp_when_both_present() {
 }
 
 #[test]
+fn whole_byte_sizes_agree_with_and_without_decimal_zeros() {
+    for (suffix, shift) in [("k", 10), ("MiB", 20), ("GB", 30), ("t", 40)] {
+        // Include both the f64 precision boundary and the last multiple that fits.
+        for bit in 0..64 {
+            let power = 1u64 << bit;
+            for n in [power - 1, power, power + 1] {
+                let expected = n.checked_mul(1u64 << shift);
+                for zeros in ["", ".0", ".000"] {
+                    let raw = format!("{n}{zeros}{suffix}");
+                    let parsed = parse_byte_size("--expert-cap", &raw, true);
+                    assert_eq!(parsed.ok(), expected, "{raw}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn decimal_byte_sizes_still_require_a_scaling_unit_and_round_to_bytes() {
+    let parse = |raw| parse_byte_size("--expert-cap", raw, true);
+    assert!(parse("1.0").is_err());
+    assert!(parse("1.0B").is_err());
+    assert_eq!(parse(".5KiB").unwrap(), 512);
+    assert_eq!(parse("0.00048828125k").unwrap(), 1); // half a byte
+    assert_eq!(parse("1.0e2m").unwrap(), 100 << 20);
+    assert!(parse("16777216.0e0t").is_err());
+}
+
+#[test]
 fn cli_byte_size_overflow_legacy_generation_and_lookahead_zero_disables_draft() {
     let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
 
-    // Float byte size overflow boundary: `2^64` (`16777216.0t`) must fail, not saturate to u64::MAX.
+    // Byte size overflow boundary: `2^64` (`16777216.0t`) must fail, not saturate to u64::MAX.
     assert!(parse_byte_size("--shared-cache-mib", "16777216.0t", true).is_err());
     assert!(parse_byte_size("--shared-cache-mib", "16777216t", true).is_err());
     assert!(parse_byte_size("--shared-cache-mib", "17179869184.0g", true).is_err());
