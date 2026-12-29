@@ -1,0 +1,6 @@
+[advisories]
+ignore = [
+  # paste is unmaintained and has no fixed version. It comes in only through tokenizers 0.23.
+  # Remove this entry once the dependency tree no longer includes paste (for example, after upgrading tokenizers).
+  "RUSTSEC-2024-0436",
+]
