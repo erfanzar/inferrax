@@ -4996,8 +4996,8 @@ enum HttpReadErr {
     Io,
 }
 
-fn read_bounded_line(
-    reader: &mut BufReader<TcpStream>,
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, HttpReadErr> {
     let mut line = Vec::new();
@@ -5030,7 +5030,16 @@ fn read_bounded_line(
 
 fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr> {
     let mut reader = BufReader::new(stream.try_clone().map_err(|_| HttpReadErr::Io)?);
-    let Some(req_bytes) = read_bounded_line(&mut reader, MAX_HEADER_BYTES)? else {
+    parse_http_request(&mut reader, stream)
+}
+
+/// Parses one HTTP request from `reader`. `out` receives the `100 Continue` interim response.
+/// Split from `read_http_request` so the parser can run on a byte slice (tests, fuzzing).
+fn parse_http_request<R: BufRead, W: Write>(
+    reader: &mut R,
+    out: &mut W,
+) -> Result<HttpRequest, HttpReadErr> {
+    let Some(req_bytes) = read_bounded_line(reader, MAX_HEADER_BYTES)? else {
         return Err(HttpReadErr::Closed);
     };
     let mut header_bytes = req_bytes.len();
@@ -5056,7 +5065,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
         if remaining == 0 {
             return Err(HttpReadErr::TooLarge("HTTP headers exceed 64 KiB".into()));
         }
-        let Some(raw_line) = read_bounded_line(&mut reader, remaining)? else {
+        let Some(raw_line) = read_bounded_line(reader, remaining)? else {
             return Err(HttpReadErr::BadRequest("unexpected EOF in HTTP headers".into()));
         };
         header_bytes += raw_line.len();
@@ -5109,14 +5118,14 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
     }
 
     if expect_continue {
-        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-        let _ = stream.flush();
+        let _ = out.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = out.flush();
     }
 
     let mut body = Vec::new();
     if chunked {
         loop {
-            let Some(size_bytes) = read_bounded_line(&mut reader, 4096)? else {
+            let Some(size_bytes) = read_bounded_line(reader, 4096)? else {
                 return Err(HttpReadErr::BadRequest("unexpected EOF in chunked body".into()));
             };
             let size_line = std::str::from_utf8(&size_bytes)
@@ -5140,7 +5149,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
                     if rem == 0 {
                         return Err(HttpReadErr::TooLarge("HTTP chunked trailers exceed 64 KiB".into()));
                     }
-                    let Some(tline) = read_bounded_line(&mut reader, rem)? else {
+                    let Some(tline) = read_bounded_line(reader, rem)? else {
                         break;
                     };
                     trailer_bytes += tline.len();
@@ -5187,6 +5196,28 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
     }
 
     Ok(HttpRequest { method, path, body })
+}
+
+/// Entry points for the `cargo-fuzz` targets in `fuzz/`; compiled only under `cfg(fuzzing)`.
+#[cfg(fuzzing)]
+pub mod fuzz_api {
+    /// Feeds raw bytes to the HTTP request parser.
+    pub fn http(mut data: &[u8]) {
+        if let Ok(req) = super::parse_http_request(&mut data, &mut std::io::sink()) {
+            assert!(req.body.len() <= super::MAX_BODY_BYTES);
+        }
+    }
+
+    /// Feeds model output to the tool-call parser.
+    pub fn tool_call(body: &str) {
+        let mut n = 0u32;
+        for call in super::parse_tool_call_body_typed(body, None, || {
+            n += 1;
+            format!("call_{n}")
+        }) {
+            std::hint::black_box(call);
+        }
+    }
 }
 
 fn write_json_response(stream: &mut TcpStream, status: u16, reason: &str, body: &Value) {

@@ -1,0 +1,28 @@
+[package]
+name = "inferrax-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+inferrax = { path = ".." }
+
+[workspace]
+
+[[bin]]
+name = "http_request"
+path = "fuzz_targets/http_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tool_call"
+path = "fuzz_targets/tool_call.rs"
+test = false
+doc = false
+bench = false
