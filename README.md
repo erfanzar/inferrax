@@ -250,7 +250,12 @@ On `Qwen3.5-9B-BF16`, on-load `--quant nvfp4` reaches **`71.1 tok/s`** in **`5.9
 cargo test --release --locked -p surgecore                  # Scheduler core (52 tests)
 cargo test --release --locked --workspace                   # Metal 4.1 suite (411 tests)
 EMLX_METAL_VERSION=3 cargo test --release --locked --workspace  # Metal 3.2 suite (411 tests)
+cargo test --locked --manifest-path tests/loom/Cargo.toml    # Expert resident bytes, no Metal required
 ```
+
+The standalone Loom tests run the cache's resident byte counter with instrumented
+atomics. They cover delivery, failed reads, rollback on disconnect, and eviction.
+They do not model the job queue, slab reuse, or GPU ordering.
 
 ## License
 
