@@ -35,16 +35,24 @@ pub use lora::LoraAdapter;
 pub use quant::{ActQuantMode, GpuQuantMatrix, QuantDispatch, QuantEngine, QuantFormat, QuantLayout, QuantMatrix};
 pub use server::{Server, ServerConfig, ServerStats};
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::ffi::{CStr, c_char, c_void};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
+    // Each server owns a dedicated thread. Its stop flag also applies while
+    // a single request has installed its own prefill cancellation guard.
+    static ENGINE_STOP: OnceCell<Arc<AtomicBool>> = const { OnceCell::new() };
     static PREFILL_CANCEL: Cell<*const AtomicBool> = const { Cell::new(std::ptr::null()) };
+}
+
+fn bind_engine_stop(stop: Arc<AtomicBool>) {
+    ENGINE_STOP.with(|slot| slot.set(stop).expect("one engine per thread"));
 }
 
 /// Signal in-flight long-running prefills and engine ticks to abort cleanly.
@@ -81,11 +89,11 @@ pub(crate) fn enter_prefill_cancel<'a>(flag: &'a AtomicBool) -> PrefillCancelGua
     }
 }
 
-/// Returns `true` if a clean shutdown interrupt (e.g. Ctrl-C) or active single-request
-/// client cancellation has been requested.
+/// Check process interrupts, this engine's shutdown, and per-request cancellation.
 #[inline]
 pub(crate) fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::Relaxed)
+        || ENGINE_STOP.with(|slot| slot.get().is_some_and(|stop| stop.load(Ordering::Relaxed)))
         || PREFILL_CANCEL.with(|p| {
             let ptr = p.get();
             // SAFETY: `PrefillCancelGuard` keeps `ptr` live for the guard's dynamic extent.

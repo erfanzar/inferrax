@@ -3943,6 +3943,7 @@ struct TokenEvent {
 struct EngineQueue {
     lock: Mutex<(Vec<EngineMsg>, bool)>,
     cv: Condvar,
+    stop: Arc<AtomicBool>,
 }
 
 impl EngineQueue {
@@ -3950,7 +3951,19 @@ impl EngineQueue {
         Self {
             lock: Mutex::new((Vec::new(), false)),
             cv: Condvar::new(),
+            stop: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn bind_engine(self: &Arc<Self>) -> QueueCloseGuard {
+        crate::bind_engine_stop(Arc::clone(&self.stop));
+        QueueCloseGuard(Arc::clone(self))
+    }
+
+    fn shutdown(&self) {
+        // Interrupt an active tick as well as waking an idle worker.
+        self.stop.store(true, Ordering::Relaxed);
+        self.push(EngineMsg::Shutdown);
     }
 
     fn close(&self) {
@@ -4224,7 +4237,7 @@ impl Server {
         let engine_thread = thread::Builder::new()
             .name("inferrax-engine".into())
             .spawn(move || {
-                let _close_guard = QueueCloseGuard(Arc::clone(&q_thread));
+                let _close_guard = q_thread.bind_engine();
                 // SAFETY: caller upholds checkpoint immutability contract.
                 let init = (|| -> Result<(Checkpoint, Option<DFlash2>, ChatTokenizer), String> {
                     let mut model = unsafe { Checkpoint::open(&cfg_for_thread.model_dir) }?;
@@ -4986,12 +4999,10 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
-        crate::request_interrupt();
-        self.shared.queue.push(EngineMsg::Shutdown);
+        self.shared.queue.shutdown();
         if let Some(handle) = self.engine_thread.take() {
             let _ = handle.join();
         }
-        crate::clear_interrupt();
     }
 }
 
@@ -9076,6 +9087,37 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutting_down_one_engine_does_not_interrupt_another_prefill() {
+        let queue = Arc::new(EngineQueue::new());
+        let worker = Arc::clone(&queue);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let engine = thread::spawn(move || {
+            let _close = worker.bind_engine();
+            {
+                let cancelled = AtomicBool::new(true);
+                let _request = crate::enter_prefill_cancel(&cancelled);
+                assert!(crate::interrupted());
+            }
+            let request = AtomicBool::new(false);
+            let _request = crate::enter_prefill_cancel(&request);
+            assert!(!crate::interrupted());
+            ready_tx.send(()).unwrap();
+            assert!(matches!(
+                worker.wait_and_drain().as_slice(),
+                [EngineMsg::Shutdown]
+            ));
+            assert!(crate::interrupted());
+        });
+
+        ready_rx.recv().unwrap();
+        let request = AtomicBool::new(false);
+        let _request = crate::enter_prefill_cancel(&request);
+        queue.shutdown();
+        engine.join().unwrap();
+        assert!(!crate::interrupted());
+    }
 
     #[test]
     fn parses_qwen_xml_and_json_tool_calls() {
