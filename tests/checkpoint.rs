@@ -1356,6 +1356,29 @@ fn qwen35_affine_u4_single_cb_matches_cpu_with_single_wait_per_token() {
     );
 }
 
+#[test]
+fn qwen35_gpu_hidden_states_of_every_row_match_cpu() {
+    // Decision heads read the final normalized state of every prompt position, not only the last.
+    let (f, vocab) = build_qwen35_u4_fixture();
+    let prompt: Vec<u32> = (0..40).map(|i| (i * 5 + 1) as u32 % vocab as u32).collect();
+
+    let mut cpu = f.open().unwrap();
+    cpu.set_shared_cache_bytes(0);
+    let want = cpu.decoder().unwrap().hidden_states(&prompt).unwrap();
+
+    let mut gpu = f.open().unwrap();
+    gpu.set_shared_cache_bytes(64 << 20);
+    let got = gpu.decoder().unwrap().hidden_states(&prompt).unwrap();
+
+    assert_eq!(want.len(), prompt.len() * 256);
+    assert_eq!(got.len(), want.len());
+    let scale = want.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+    for (row, (a, b)) in got.chunks(256).zip(want.chunks(256)).enumerate() {
+        let err = a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(err < 2e-2 * scale, "row {row}: GPU and CPU hidden states differ by {err} (scale {scale})");
+    }
+}
+
 struct M5TestSpec {
     hidden: usize,
     vocab: usize,
