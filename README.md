@@ -43,6 +43,8 @@ cargo build --release --locked
 ./target/release/inferrax launch xerxes   --model Inferrax/Qwen4-35B-A3B-rax --cc 4 --max-model-len 131k --kv-cache int8
 
 # Run 763B DeepSeek-V4.1 (1.4-bit, folded DSpark + SSD Engram) on a 64 GiB Mac
+# Optional: export INFERRAX_DEEPSEEK_REASONING_GUARD=1 to close sustained exact loops
+# in prompts ending with <think>. Disabled by default. Intentional repetition can trigger it.
 ./target/release/inferrax serve --model Inferrax/DeepSeek-V4.1-Flash-1.4bit-rax \
   --cc 1 --kv-cache int8 --max-model-len 131k --prefix-cache-entries 0 --prefix-cache-disk-size 32g --port 11559
 

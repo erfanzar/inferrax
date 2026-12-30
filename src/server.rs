@@ -4387,6 +4387,11 @@ impl Server {
                 let mut sched = match sched_res {
                     Ok(mut s) => {
                         s.add_stop_ids(&chat_tok.extra_eos_ids());
+                        if matches!(chat_tok.kind, TemplateKind::DeepSeekV41)
+                            && std::env::var("INFERRAX_DEEPSEEK_REASONING_GUARD").as_deref() == Ok("1")
+                        {
+                            s.reasoning_tags = chat_tok.think_open.zip(chat_tok.think_close);
+                        }
                         let mut resolved_disk_dir: Option<PathBuf> = None;
                         let mut opened_kv_store: Option<Arc<crate::kv_store::KvStore>> = None;
                         if cfg_for_thread.prefix_cache_disk_bytes > 0 {

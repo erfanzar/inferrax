@@ -9,6 +9,7 @@
 //! New requests can enter between any two ticks.
 
 mod lookahead;
+mod reasoning_loop;
 
 use crate::{Checkpoint, DFlash2, Decoder, dflash2, kv_store::{KvStore, KvStoreConfig, KvStoreStats}, qwen4::Qwen4, vision::{ImageSpanKey, PromptMultimodal}};
 use sha2::{Digest, Sha256};
@@ -35,6 +36,7 @@ pub struct Event {
 }
 
 struct Sequence<'a> {
+    reasoning_loop: Option<reasoning_loop::Guard>,
     id: String,
     decoder: Option<Decoder<'a>>,
     dflash: Option<dflash2::Session>,
@@ -215,6 +217,7 @@ pub struct Scheduler<'a> {
     deferred_results: Vec<(String, Result<CacheLookup, String>)>,
     pending: Vec<Event>,
     stop_ids: Vec<i32>,
+    pub(crate) reasoning_tags: Option<(u32, u32)>,
     vocab: u32,
     max_sequences: usize,
     max_model_len_override: Option<usize>,
@@ -356,7 +359,7 @@ impl<'a> Scheduler<'a> {
             checkpoint, core, sequences: HashMap::new(), ids: HashMap::new(),
             deferred: VecDeque::new(),
             deferred_results: Vec::new(),
-            pending: Vec::new(), stop_ids, vocab, max_sequences,
+            pending: Vec::new(), stop_ids, reasoning_tags: None, vocab, max_sequences,
             max_model_len_override: max_model_len, context_limit, supports_clone_live,
             digits: None, dflash, builtin_mtp, head,
             failure: None, draft_stats: DraftStats::default(),
@@ -1195,6 +1198,7 @@ impl<'a> Scheduler<'a> {
         let prompt_len = tokens.len();
         self.ids.insert(id.to_owned(), handle);
         self.sequences.insert(handle, Sequence {
+            reasoning_loop: reasoning_loop::Guard::new(self.reasoning_tags, &tokens),
             id: id.to_owned(),
             decoder,
             dflash,
@@ -1657,7 +1661,7 @@ impl<'a> Scheduler<'a> {
                 };
                 let mut matches = -1;
                 match result {
-                    Ok((mut decoder, chunk_tokens, (ids, count, replayed, captured))) => {
+                    Ok((mut decoder, chunk_tokens, (mut ids, count, replayed, captured))) => {
                         let sequence = self.sequences.get_mut(&handle).ok_or("scheduled decoder disappeared")?;
                         let advanced = if verify { ids.len() } else { plan.scheduled[i] as usize };
                         let mut pending_dflash_snaps: Vec<([u8; 32], usize, DFlashCheckpoint)> = Vec::new();
@@ -1901,6 +1905,9 @@ impl<'a> Scheduler<'a> {
                             }
                         }
                         let sequence = self.sequences.get_mut(&handle).ok_or("scheduled decoder disappeared")?;
+                        if let Some(guard) = &mut sequence.reasoning_loop {
+                            guard.observe(&mut ids, &self.stop_ids);
+                        }
                         let start = sampled.len();
                         sampled.extend(ids.iter().map(|&id| id as i32));
                         sequence.pending_tree = None;
