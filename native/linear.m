@@ -2088,9 +2088,11 @@ void *emlx_snapshot_alloc_shared(void *handle, const size_t *lens, size_t count)
 }
 
 size_t emlx_buffer_length(void *buf) {
-    if (!buf) return 0;
-    id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
-    return b.length;
+    @autoreleasepool {
+        if (!buf) return 0;
+        id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
+        return b.length;
+    }
 }
 
 // Allocate a retained Private state buffer from the decoder pool (same allocator
@@ -2109,21 +2111,25 @@ void *emlx_alloc_private(void *handle, size_t bytes) {
 }
 
 size_t emlx_snapshot_count(void *snapshot) {
-    if (!snapshot) return 0;
-    NSArray<id<MTLBuffer>> *arr = (__bridge NSArray<id<MTLBuffer>> *)snapshot;
-    return arr.count;
+    @autoreleasepool {
+        if (!snapshot) return 0;
+        NSArray<id<MTLBuffer>> *arr = (__bridge NSArray<id<MTLBuffer>> *)snapshot;
+        return arr.count;
+    }
 }
 
 // Expose the CPU contents of buffer `idx` (Shared storage only).
 bool emlx_snapshot_contents(void *snapshot, size_t idx, void **contents, size_t *length) {
-    if (!snapshot || !contents || !length) return false;
-    NSArray<id<MTLBuffer>> *arr = (__bridge NSArray<id<MTLBuffer>> *)snapshot;
-    if (idx >= arr.count) return false;
-    id<MTLBuffer> b = arr[idx];
-    if (b.storageMode != MTLStorageModeShared) return false;
-    *contents = b.contents;
-    *length = b.length;
-    return *contents != NULL;
+    @autoreleasepool {
+        if (!snapshot || !contents || !length) return false;
+        NSArray<id<MTLBuffer>> *arr = (__bridge NSArray<id<MTLBuffer>> *)snapshot;
+        if (idx >= arr.count) return false;
+        id<MTLBuffer> b = arr[idx];
+        if (b.storageMode != MTLStorageModeShared) return false;
+        *contents = b.contents;
+        *length = b.length;
+        return *contents != NULL;
+    }
 }
 
 // Allocate independent Metal buffer clones of `src_bufs[0..count]` in one single blit CB.
