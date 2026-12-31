@@ -376,6 +376,7 @@ name = "inferrax"
 version = "0.2.0"
 dependencies = [
  "half",
+ "libc",
  "memmap2",
  "ring",
  "rustls",

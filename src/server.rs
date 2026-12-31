@@ -4164,6 +4164,32 @@ impl SharedState {
     }
 }
 
+// A fixed sleep after WouldBlock charges the next connection for the
+// rest of that sleep. Wake on readability, but keep checking the public
+// shutdown flag even when the listener stays idle.
+#[cfg(unix)]
+fn wait_for_connection(listener: &TcpListener, timeout_ms: u16) -> bool {
+    let mut fd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll borrows one writable entry for the duration of
+    // this call; the listener keeps its descriptor alive.
+    let ready = unsafe { libc::poll(&mut fd, 1, i32::from(timeout_ms)) };
+    if ready > 0 && fd.revents & libc::POLLIN != 0 {
+        return true;
+    }
+    if ready == 0
+        || (ready < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted)
+    {
+        return false;
+    }
+    // Back off on persistent errors. The next accept reports the error.
+    thread::sleep(Duration::from_millis(5));
+    false
+}
+
 /// Running local HTTP/1.1 OpenAI + Anthropic inference server.
 pub struct Server {
     listener: TcpListener,
@@ -4968,6 +4994,9 @@ impl Server {
                     }
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    #[cfg(unix)]
+                    wait_for_connection(&self.listener, 5);
+                    #[cfg(not(unix))]
                     thread::sleep(Duration::from_millis(5));
                 }
                 Err(e) => {
@@ -9076,6 +9105,49 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn listener_wait_times_out_when_idle_and_wakes_without_accepting() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (ready, start) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            // An interrupt may end one wait early. Do not let a permanent
+            // immediate return (a spin loop) or the old 5ms sleep pass.
+            assert!((0..3).any(|_| {
+                let begin = Instant::now();
+                assert!(!wait_for_connection(&listener, 25));
+                begin.elapsed() >= Duration::from_millis(15)
+            }));
+            ready.send(()).unwrap();
+            assert!((0..3).any(|_| wait_for_connection(&listener, 5000)));
+            tx.send(listener).unwrap();
+        });
+        // Bound both the idle shutdown check and wakeup. A timeout, no-op
+        // or the old fixed sleep cannot report a readable socket.
+        start.recv_timeout(Duration::from_secs(2)).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let client = TcpStream::connect(addr).unwrap();
+        let listener = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
+        let (_, peer) = listener.accept().unwrap();
+        assert_eq!(peer, client.local_addr().unwrap());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        // A second connection can already be queued on entry.
+        let client = TcpStream::connect(addr).unwrap();
+        assert!((0..3).any(|_| wait_for_connection(&listener, 25)));
+        assert_eq!(listener.accept().unwrap().1, client.local_addr().unwrap());
+    }
 
     #[test]
     fn parses_qwen_xml_and_json_tool_calls() {
