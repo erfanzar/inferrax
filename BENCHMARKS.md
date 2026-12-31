@@ -262,3 +262,24 @@ Measured with [`examples/quant_kld.rs`](examples/quant_kld.rs) over 261 full-voc
 ```sh
 python3 benchmarks/compare.py llama --llama-server /path/to/llama-server --gguf /path/to/model.gguf
 ```
+
+---
+
+## CPU-Only Micro-Benchmarks (`criterion`)
+
+`benchmarks/compare.py` and the `examples/` benches measure the whole system: they need an Apple Silicon Mac and downloaded checkpoints, and a small CPU-side regression disappears in GPU time and run-to-run noise. For the CPU-only parts of `surgecore`, use [`criterion`](https://crates.io/crates/criterion) instead. It needs no GPU and no model, and it compares against a saved baseline statistically.
+
+| Use | When |
+| --- | --- |
+| `cargo bench -p surgecore --bench kv` | You touched prefix hashing (`KeyHasher::chain`), the page pool (`PagePool::get_new`, `release`) or the waiting queues (`Queue::remove`) and want to know whether those paths got slower or faster. |
+| `benchmarks/compare.py` and `examples/` | You want end-to-end tokens/s, TTFT or memory against MLX or `llama.cpp`. |
+
+Compare a change against `main` on one idle machine:
+
+```sh
+cargo bench -p surgecore --bench kv -- --save-baseline main
+# switch to the branch under test
+cargo bench -p surgecore --bench kv -- --baseline main
+```
+
+Shared CI runners are too noisy for these numbers, so they are not gated in CI. The `kv` bench covers `prefix_chain` at 2K, 32K and 128K tokens, `get_new` from the front of the free list and from the last data-parallel shard, `release` for 16 to 1,024 pages, and `Queue::remove` for both policies at 100 to 10,000 waiting requests.

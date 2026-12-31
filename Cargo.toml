@@ -7,6 +7,9 @@ license = "MIT"
 description = "Inference-only Metal kernels for Apple Silicon"
 publish = false
 
+[workspace]
+members = ["vendor/surgecore"]
+
 [dependencies]
 half = "2.7"
 memmap2 = "0.9"

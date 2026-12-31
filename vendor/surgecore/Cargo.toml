@@ -6,3 +6,10 @@ edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
 publish = false
+
+[dev-dependencies]
+criterion = "0.7"
+
+[[bench]]
+name = "kv"
+harness = false
