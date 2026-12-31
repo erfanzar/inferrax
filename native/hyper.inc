@@ -5,6 +5,15 @@ typedef struct {
     uint32_t failure;
 } RoutedRow;
 
+// Shared by prefill and decode. Even kernels that don't read write_h must
+// bind the full constant buffer declared in hyper.metal.
+typedef struct {
+    uint32_t width, inject;
+    float eps;
+    uint32_t write_h;
+} HcShape;
+_Static_assert(sizeof(HcShape) == 16, "HcShape must match hyper.metal");
+
 typedef struct {
     const Projection *down;
     const Projection *up;
@@ -105,7 +114,7 @@ static bool encode_final_tail(EmlxLinear *linear, id<MTLCommandBuffer> command,
         [encoder setBuffer:staging offset:0 atIndex:11];
         [encoder dispatchThreadgroups:MTLSizeMake(4 * count, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
     } else {
-        struct { uint32_t width, inject; float eps; uint32_t write_h; } shape = {width, 0u, tail->eps, 0u};
+        HcShape shape = {width, 0u, tail->eps, 0u};
         bool fast_norm = width == 2048 && linear->pipelines[HcNorm2048].maxTotalThreadsPerThreadgroup >= 512;
         [encoder setComputePipelineState:linear->pipelines[fast_norm ? HcNorm2048 : HcNorm]];
         [encoder setBytes:&shape length:sizeof(shape) atIndex:0];
@@ -471,7 +480,7 @@ static bool encode_mixer(EmlxLinear *linear, id<MTLCommandBuffer> command,
     } else {
         bool fast_norm = width == 2048 && linear->pipelines[HcNorm2048].maxTotalThreadsPerThreadgroup >= 512;
         if (!fast_norm) write_h = false;
-        struct { uint32_t width, inject; float eps; uint32_t write_h; } shape = {width, (uint32_t)mixer, chain->eps, (uint32_t)write_h};
+        HcShape shape = {width, (uint32_t)mixer, chain->eps, (uint32_t)write_h};
         [encoder setComputePipelineState:linear->pipelines[fast_norm ? HcNorm2048 : HcNorm]];
         [encoder setBytes:&shape length:sizeof(shape) atIndex:0];
         [encoder setBuffer:staging offset:plan->streams atIndex:1];

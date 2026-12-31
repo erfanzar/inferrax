@@ -1,6 +1,7 @@
 // Each Qwen4 mixer normalizes four residual streams independently. The second
 // one first injects the attention output into the same row's residuals.
 struct HcShape { uint width, inject; float eps; uint write_h; };
+static_assert(sizeof(HcShape) == 16, "HcShape must match hyper.inc");
 
 // Fast low-SRAM (68 B vs 8.2 KB) float4-vectorized RMSNorm + optional attention
 // injection specialized for Qwen4 width == 2048 with 512 threads (16 SIMDs).
