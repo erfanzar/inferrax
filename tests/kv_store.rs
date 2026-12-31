@@ -265,6 +265,60 @@ fn kv_store_hard_disk_cap_evicts_lru_and_hits_refresh_order() {
 }
 
 #[test]
+fn kv_store_peer_hit_refreshes_lru_for_an_open_writer() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let d = TempDir::new("peer-hit");
+    let f = fp("shared");
+    let cap = 90_000; // Two 40 KB snapshots plus headers.
+    let seed = open(&d.0, cap, f);
+    for k in 1..=2 {
+        save(&seed, &[k], &[], payload(k as u8, &[40_000]), false);
+    }
+    drop(seed);
+
+    // Give both stores the same initial order without relying on sleeps.
+    for path in kv_files(&d.0) {
+        let k = kv_store::read_header(&path).unwrap().tokens[0];
+        let time = UNIX_EPOCH + Duration::from_secs(u64::from(k));
+        fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    }
+    let writer = open(&d.0, cap, f);
+    let peer = open(&d.0, cap, f);
+    assert!(load(&peer, &[1, 7], &[]).is_some());
+    save(&writer, &[3], &[], payload(3, &[40_000]), false);
+    assert_eq!(writer.stats().evictions, 1);
+
+    let check = open(&d.0, cap, f);
+    assert!(check.lookup(&[1, 7], &[]).is_some(), "peer hit must survive eviction");
+    assert!(check.lookup(&[2, 7], &[]).is_none());
+    assert!(check.lookup(&[3, 7], &[]).is_some());
+}
+
+#[test]
+fn kv_store_local_hit_advances_past_a_future_mtime() {
+    use std::time::{Duration, SystemTime};
+
+    let d = TempDir::new("lru-clock");
+    let s = open(&d.0, 90_000, fp("clock")); // Room for two snapshots.
+    let write = |k| save(&s, &[k], &[], payload(0, &[40_000]), false);
+    write(1);
+    let first = kv_files(&d.0).pop().unwrap();
+    write(2);
+
+    // Simulate a peer whose clock is ahead, then let the writer observe its hit.
+    let ahead = SystemTime::now() + Duration::from_secs(3600);
+    fs::File::options().write(true).open(first).unwrap().set_modified(ahead).unwrap();
+    write(3);
+    assert!(s.lookup(&[1, 7], &[]).is_some(), "writer missed the newer mtime");
+
+    assert!(load(&s, &[3, 7], &[]).is_some());
+    write(4);
+    assert!(s.lookup(&[3, 7], &[]).is_some(), "local hit must outrank the observed mtime");
+    assert!(s.lookup(&[1, 7], &[]).is_none());
+}
+
+#[test]
 fn kv_store_cap_is_global_across_models_and_lru_survives_restart() {
     let d = TempDir::new("global");
     let entry = 50_000usize;

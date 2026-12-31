@@ -1800,8 +1800,9 @@ impl Shared {
     fn enforce_cap(&self, keep: Option<u64>) {
         let mut idx = lock(&self.index);
         // Reconcile our own index against disk: drop ghosts deleted by other processes
-        // or `cache clear`, refresh sizes, and discover peer-written files in `self.dir`.
+        // or `cache clear`, refresh sizes and recency, and discover peer-written files in `self.dir`.
         let mut known_names = HashSet::with_capacity(idx.entries.len());
+        let mut clock = idx.clock;
         idx.entries.retain_mut(|e| {
             let p = self.dir.join(&e.name);
             let Ok(m) = fs::symlink_metadata(&p) else { return false };
@@ -1809,9 +1810,13 @@ impl Shared {
                 return false;
             }
             e.bytes = m.len();
+            // Peer hits update mtime. Keep local ticks ahead of any time we import.
+            e.last_used = e.last_used.max(mtime_ms(&m));
+            clock = clock.max(e.last_used);
             known_names.insert(e.name.clone());
             true
         });
+        idx.clock = clock;
         idx.foreign = scan_foreign(&self.root, &self.dir);
         if let Ok(files) = fs::read_dir(&self.dir) {
             for f in files.flatten() {
