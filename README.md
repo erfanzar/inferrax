@@ -259,6 +259,18 @@ cargo test --release --locked --workspace                   # Metal 4.1 suite (4
 EMLX_METAL_VERSION=3 cargo test --release --locked --workspace  # Metal 3.2 suite (411 tests)
 ```
 
+### Fuzzing
+
+`fuzz/` holds [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) targets for the two parsers that handle untrusted input: `http_request` (request line, headers, `Content-Length`, chunked bodies) and `tool_call` (tool-call blocks in model output). They need a nightly toolchain and Apple Silicon, like the rest of the crate; the main build stays on stable.
+
+```bash
+cargo install cargo-fuzz
+cargo +nightly fuzz run http_request -- -max_total_time=300
+cargo +nightly fuzz run tool_call -- -max_total_time=300
+```
+
+`fuzz/corpus/` seeds each target with valid inputs. A crash input from `fuzz/artifacts/` should become a normal regression test.
+
 ## License
 
 MIT — see [LICENSE](LICENSE) (and [vendor/surgecore/README.md](vendor/surgecore/README.md) for the vendored scheduler crate).

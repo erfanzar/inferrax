@@ -19,3 +19,6 @@ sha2 = "0.10"
 surgecore = { path = "vendor/surgecore" }
 tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 webpki-roots = "1.0"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
