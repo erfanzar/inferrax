@@ -11,6 +11,37 @@ use crate::{
 };
 use std::sync::Arc;
 
+// Only the single-sequence routed fallback is eligible. In particular, never
+// reinterpret a 16-row speculative verification batch as two prefill tiles.
+fn q8_prefill_budget(c: &Checkpoint, n: usize) -> Option<usize> {
+    if n < 64 || !c.supports_resident_projections() || c.expert_cache().is_none()
+        || c.config["quantization"]["bits"].as_u64() != Some(8)
+        || c.config["quantization"]["group_size"].as_u64() != Some(64)
+        || c.text()["hidden_size"].as_u64() != Some(2048)
+        || c.text()["indexer_compress_ratio"].as_u64() != Some(4)
+        || std::env::var("INFERRAX_Q8_WIDE_PREFILL").as_deref() != Ok("1")
+    {
+        return None;
+    }
+    usize::try_from(c.text()["indexer_budget"].as_u64()?).ok()
+}
+
+// Pair complete eight-row text tiles. After a prefix hit the starting
+// position need not be aligned. Preserve the original short tile wherever
+// pairing would cross a dense-kernel or sparse-attention boundary.
+fn q8_prefill_tile(pos: usize, left: usize, budget: usize, mm: Option<&PromptMultimodal>) -> usize {
+    let short = Qwen4::BATCH_TOKENS.min(left);
+    let wide = Qwen4::BATCH_ROWS;
+    if left < wide { return short; }
+    let end = pos + wide;
+    if [512, 2048, budget].iter().any(|&edge| pos < edge && edge < end)
+        || mm.is_some_and(|prompt| prompt.spans.iter().any(|s| pos < s.end() && s.start < end))
+    {
+        return short;
+    }
+    wide
+}
+
 pub(crate) enum PromptSnapshot {
     DeepSeek(DeepSeekPromptSnap),
     Inkling2(Inkling2PromptSnap),
@@ -1103,7 +1134,7 @@ impl Decoder<'_> {
             .filter(|((saved, _), _)| matches!(saved, Ok((_, Some(_)))))
             .map(|((_, &sampled), s)| if sampled { s.as_ref().and_then(TokenSelector::gpu_k) } else { Some(0) }).collect();
         let plan = Head::for_rows(&head, false, reductions.iter().copied());
-        let hidden = Qwen4::forward_batch_capturing(c, &mut active, capture_layers, plan);
+        let hidden = Qwen4::forward_batch_capturing(c, &mut active, capture_layers, plan, false);
         let inputs: Vec<_> = hidden.iter().zip(&reductions).filter_map(|(r, &k)| {
             let out = r.as_ref().ok()?;
             (k == Some(0) && out.head.is_none()).then_some(&out.hidden)
@@ -1676,6 +1707,10 @@ impl Decoder<'_> {
         }).collect();
         // Pack consecutive spans, never padding a short row or materializing
         // residuals for an entire prompt. Keep caller-owned token slices intact.
+        let q8_budget = match rows {
+            [(_, tokens)] => q8_prefill_budget(checkpoint, tokens.len()),
+            _ => None,
+        };
         let mut pending: Vec<_> = rows.iter().map(|(_, tokens)| *tokens).collect();
         loop {
             let mut remaining = Qwen4::BATCH_ROWS;
@@ -1687,11 +1722,16 @@ impl Decoder<'_> {
                 let Ok((end, _, _, _)) = &*result else { continue };
                 if tokens.is_empty() { continue; }
                 let State::Qwen4(state) = &mut decoder.state else { unreachable!() };
-                let (span, rest) = tokens.split_at(remaining.min(row_cap).min(tokens.len()));
+                let pos = *end - tokens.len();
+                let take = match q8_budget {
+                    Some(budget) => q8_prefill_tile(pos, tokens.len(), budget, decoder.multimodal.as_deref()),
+                    None => remaining.min(row_cap).min(tokens.len()),
+                };
+                let (span, rest) = tokens.split_at(take);
                 let k = if !rest.is_empty() { None } else if emit { Some(0) } else {
                     selectors.get(i).and_then(Option::as_deref).and_then(TokenSelector::gpu_k)
                 };
-                active.push((state, span, *end - tokens.len(), decoder.multimodal.as_deref()));
+                active.push((state, span, pos, decoder.multimodal.as_deref()));
                 active_tokens.push(span);
                 destinations.push((i, k, result));
                 *tokens = rest;
@@ -1707,7 +1747,8 @@ impl Decoder<'_> {
             } else {
                 capture_layers
             };
-            let outputs = Qwen4::forward_batch_capturing(checkpoint, &mut active, taps, plan);
+            let paired = q8_budget.is_some() && active[0].1.len() == Qwen4::BATCH_ROWS;
+            let outputs = Qwen4::forward_batch_capturing(checkpoint, &mut active, taps, plan, paired);
             for (((state, _, span_start, mm), span), ((i, k, result), output)) in active.into_iter().zip(active_tokens).zip(destinations.into_iter().zip(outputs)) {
                 match output {
                     Ok(mut out) => if let Ok((_, slot, cap_slot, tok_slot)) = result {
@@ -1745,6 +1786,48 @@ impl Decoder<'_> {
             if end >= mm.mrope_positions.len() {
                 self.multimodal = None;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::q8_prefill_tile;
+    use crate::vision::{ImageSpan, PromptMultimodal};
+
+    #[test]
+    fn q8_pairs_only_complete_tiles_in_one_attention_regime() {
+        for budget in [1024, 2048, 4096] {
+            for edge in [512, 2048, budget] {
+                for start in edge - 32..=edge + 8 {
+                    for len in [1, 7, 8, 9, 15, 16, 17, 63, 64, 129] {
+                        let mut pos = start;
+                        while pos < start + len {
+                            let left = start + len - pos;
+                            let take = q8_prefill_tile(pos, left, budget, None);
+                            let crosses = pos < edge && pos + 16 > edge;
+                            assert_eq!(take, if crosses || left < 16 { left.min(8) } else { 16 });
+                            pos += take;
+                        }
+                        assert_eq!(pos, start + len);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn q8_wide_text_resumes_after_images_and_shifted_prefix_hits() {
+        let mut mm = PromptMultimodal::default();
+        for start in [29, 83] {
+            mm.spans.push(ImageSpan {
+                start, grid_thw: [1, 8, 12], n_tokens: 24, out_hidden: 1,
+                hash: 0, embeds: vec![0.; 24].into(),
+            });
+        }
+        for pos in 0..128 {
+            let overlaps = (pos..pos + 16).any(|p| (29..53).contains(&p) || (83..107).contains(&p));
+            assert_eq!(q8_prefill_tile(pos, 64, 2048, Some(&mm)), if overlaps { 8 } else { 16 });
         }
     }
 }

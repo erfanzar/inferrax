@@ -3312,7 +3312,7 @@ struct QsaShape {
 
 struct QsaRunParams {
     uint pos0, span, score_stride, max_blocks;
-    uint tok_first, pad0, pad1, pad2;
+    uint tok_first, pad0, pad1, paired;
 };
 
 // Normalize + partial-RoPE indexer queries in-place inside `qk`, and append
@@ -3591,6 +3591,48 @@ kernel void qsa_pool_blocks_mrope(constant AttentionShape &s [[buffer(0)]],
     }
     for (uint i = idx_rotary + lane; i < D; i += 32u) {
         dst[i] = half(tg_k[i] * (scale * (knw[i] + s.offset)));
+    }
+}
+
+// SIMT prefill, span 16, four 128-wide index heads, compression ratio 4.
+// Reuse each query over four keys while keeping the head reduction order
+// of qsa_score_blocks. Four groups along y cover disjoint sets of rows.
+kernel void qsa_score_q8_tile(constant QsaShape &qsa [[buffer(0)]],
+                              constant QsaRunParams &p [[buffer(1)]],
+                              device const float *qk [[buffer(2)]],
+                              device const half *block_k_buf [[buffer(3)]],
+                              device float *scores [[buffer(4)]],
+                              device const uint *stop [[buffer(5)]],
+                              uint2 group [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint first = group.x * 16u + sg * 4u;
+    if (*stop || first >= p.max_blocks) return;
+    auto k4 = reinterpret_cast<device const half4 *>(block_k_buf);
+    half4 keys[4];
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < 4u; ++j) {
+        keys[j] = first + j < p.max_blocks ? k4[(first + j) * 32u + lane] : half4(0.0h);
+    }
+    float inv_sd = rsqrt(float(qsa.head_dim));
+    uint start = group.y * 4u;
+    for (uint t = start; t < start + 4u; ++t) {
+        uint complete = (p.pos0 + t + 1u) / 4u;
+        if (complete <= qsa.block_topk || first >= complete) continue;
+        auto q4 = reinterpret_cast<device const float4 *>(qk + ulong(t) * 5u * 128u);
+        float total[4] = {};
+        for (uint h = 0; h < 4u; ++h) {
+            half4 q = half4(q4[h * 32u + lane]);
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4u; ++j) {
+                float d = simd_sum(float(dot(q, keys[j])));
+                total[j] += max(d, 0.0f);
+            }
+        }
+        if (lane == 0u) {
+            for (uint j = 0; j < 4u && first + j < complete; ++j)
+                scores[ulong(t) * p.score_stride + first + j] = total[j] * inv_sd;
+        }
     }
 }
 
@@ -4139,52 +4181,58 @@ kernel void qsa_topk_blocks(constant QsaShape &qsa [[buffer(0)]],
     }
 }
 
-// Deduplicate top-k blocks across span (2..=16) speculative verify/tree tokens into
-// strictly ascending `uint2(block_id, tok_mask16)` entries via a chunked 16-bit SRAM
-// bitmap (15,872 blocks = 63,488 tokens per chunk -> 2 passes at 128K, zero CAS loops,
-// zero hash collisions, arbitrary context length). Grid: (1, 1, 1), threads: (256, 1, 1).
-kernel void qsa_union_verify_blocks(constant QsaShape &qsa [[buffer(0)]],
-                                    constant QsaRunParams &p [[buffer(1)]],
-                                    device const uint *sel_blocks [[buffer(2)]],
-                                    device uint2 *union_entries [[buffer(3)]],
-                                    device uint *union_count [[buffer(4)]],
-                                    device const uint *stop [[buffer(5)]],
-                                    uint tid [[thread_index_in_threadgroup]],
-                                    uint lane [[thread_index_in_simdgroup]],
-                                    uint sg [[simdgroup_index_in_threadgroup]]) {
+// A verification span uses one 16-bit mask per block. Paired Q8 prefill
+// uses two independent groups of eight rows and a byte per block in each
+// bitmap. Both variants scan 15,872 blocks per chunk and emit sorted
+// uint2(block_id, global_row_mask) entries. One 256-thread group per list.
+template <uint Bits>
+kernel void qsa_union_blocks(constant QsaShape &qsa [[buffer(0)]],
+                             constant QsaRunParams &p [[buffer(1)]],
+                             device const uint *sel_blocks [[buffer(2)]],
+                             device uint2 *union_entries [[buffer(3)]],
+                             device uint *union_count [[buffer(4)]],
+                             device const uint *stop [[buffer(5)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]]) {
     if (*stop) {
-        if (tid == 0u) union_count[0] = 0u;
+        if (tid == 0u) union_count[group] = 0u;
         return;
     }
-    constexpr uint BM_WORDS = 7936u;          // 31,744 B SRAM -> 15,872 blocks (2 x 16-bit masks/word)
-    constexpr uint CHUNK_BLKS = BM_WORDS * 2u;
-    threadgroup atomic_uint ht[BM_WORDS];
+    constexpr uint per_word = 32u / Bits, mask = (1u << Bits) - 1u;
+    constexpr uint CHUNK_BLKS = 15872u;
+    threadgroup atomic_uint ht[CHUNK_BLKS / per_word];
     threadgroup uint sg_cnt[8];
     threadgroup uint tg_base_out;
 
-    uint max_cb = p.pad1 ? (p.pos0 / qsa.compress_ratio) : ((p.pos0 + p.span) / qsa.compress_ratio);
+    // Each group fits Bits * topk entries in the existing allocation.
+    uint first = group * Bits;
+    uint end = min(first + Bits, p.span);
+    uint base = first * qsa.block_topk;
+    uint max_cb = p.pad1 ? (p.pos0 / qsa.compress_ratio) : ((p.pos0 + end) / qsa.compress_ratio);
     if (tid == 0u) tg_base_out = 0u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint c_start = 0u; c_start < max_cb; c_start += CHUNK_BLKS) {
         uint c_len = min(CHUNK_BLKS, max_cb - c_start);
-        uint n_words = (c_len + 1u) >> 1;
+        uint n_words = (c_len + per_word - 1u) / per_word;
         for (uint i = tid; i < n_words; i += 256u) {
             atomic_store_explicit(&ht[i], 0u, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint t = 0u; t < p.span; ++t) {
+        for (uint t = first; t < end; ++t) {
             uint complete_blocks = p.pad1 ? max_cb : ((p.pos0 + t + 1u) / qsa.compress_ratio);
             bool use_sparse = (complete_blocks > qsa.block_topk);
             uint n_blks = use_sparse ? qsa.block_topk : complete_blocks;
             device const uint *sb = sel_blocks + ulong(t) * qsa.block_topk;
-            uint bit = 1u << t;
+            uint bit = 1u << (t - first);
             for (uint bk = tid; bk < n_blks; bk += 256u) {
                 uint b = use_sparse ? sb[bk] : bk;
                 if (b >= c_start && b < c_start + c_len) {
                     uint rel = b - c_start;
-                    atomic_fetch_or_explicit(&ht[rel >> 1], bit << ((rel & 1u) << 4), memory_order_relaxed);
+                    atomic_fetch_or_explicit(&ht[rel / per_word], bit << ((rel % per_word) * Bits), memory_order_relaxed);
                 }
             }
         }
@@ -4196,7 +4244,9 @@ kernel void qsa_union_verify_blocks(constant QsaShape &qsa [[buffer(0)]],
         for (uint w = w0; w < w1; ++w) {
             uint v = atomic_load_explicit(&ht[w], memory_order_relaxed);
             if (v) {
-                my_cnt += uint((v & 0xFFFFu) != 0u) + uint((v >> 16) != 0u);
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < per_word; ++j)
+                    my_cnt += uint(((v >> (j * Bits)) & mask) != 0u);
             }
         }
         uint sg_tot = simd_sum(my_cnt);
@@ -4212,17 +4262,25 @@ kernel void qsa_union_verify_blocks(constant QsaShape &qsa [[buffer(0)]],
         for (uint w = w0; w < w1; ++w) {
             uint v = atomic_load_explicit(&ht[w], memory_order_relaxed);
             if (!v) continue;
-            uint b0 = c_start + (w << 1);
-            uint m0 = v & 0xFFFFu;
-            uint m1 = v >> 16;
-            if (m0) union_entries[pos++] = uint2(b0 + 0u, m0);
-            if (m1) union_entries[pos++] = uint2(b0 + 1u, m1);
+            uint b0 = c_start + w * per_word;
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < per_word; ++j) {
+                uint rows = (v >> (j * Bits)) & mask;
+                if (rows) union_entries[base + pos++] = uint2(b0 + j, rows << first);
+            }
         }
         if (tid == 255u) tg_base_out = pos;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (tid == 0u) union_count[0] = tg_base_out;
+    if (tid == 0u) union_count[group] = tg_base_out;
 }
+
+template [[host_name("qsa_union_verify_blocks")]]
+kernel void qsa_union_blocks<16>(constant QsaShape &, constant QsaRunParams &, device const uint *,
+                                 device uint2 *, device uint *, device const uint *, uint, uint, uint, uint);
+template [[host_name("qsa_union_q8_pairs")]]
+kernel void qsa_union_blocks<8>(constant QsaShape &, constant QsaRunParams &, device const uint *,
+                                device uint2 *, device uint *, device const uint *, uint, uint, uint, uint);
 
 // Block-sparse online-softmax GQA with sigmoid output gate (works on Metal 3.2/4.0/4.1,
 // supports both FP16 KV (s.gate == 2) and FP32 KV, handles both dense prefix tokens and
@@ -4921,9 +4979,11 @@ kernel void gqa_qsa_sparse_split_sram(constant AttentionShape &s [[buffer(0)]],
     uint n_tok = min(4u, p.span - t0);
     uint tile_bits = (1u << n_tok) - 1u;
 
-    uint U = union_count[0];
-    uint u0 = (U * sp) / splits;
-    uint u1 = (U * (sp + 1u)) / splits;
+    uint list = p.paired ? t0 / 8u : 0u;
+    uint base = list * 8u * qsa.block_topk;
+    uint U = union_count[list];
+    uint u0 = base + (U * sp) / splits;
+    uint u1 = base + (U * (sp + 1u)) / splits;
     bool last_sp = (sp + 1u == splits);
 
     float inv_sd = rsqrt(256.0f);

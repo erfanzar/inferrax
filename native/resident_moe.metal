@@ -184,6 +184,7 @@ kernel void resident_select_match_256(constant ResidentMoE &s [[buffer(0)]],
                                       constant SharedGate4 &sg_gate [[buffer(10)]],
                                       device const float *x [[buffer(11)]],
                                       device uint *matches [[buffer(12)]],
+                                      device half4 *packed_input [[buffer(13)]],
                                       uint tid [[thread_index_in_threadgroup]],
                                       uint lane [[thread_index_in_simdgroup]],
                                       uint sg [[simdgroup_index_in_threadgroup]],
@@ -206,7 +207,8 @@ kernel void resident_select_match_256(constant ResidentMoE &s [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint slots = n_sg * (s.k + 1);
     bool compact_ind = (s.flags == 0u) && ((sg_gate.cfg & 4u) != 0u);
-    if (!compact_ind) {
+    bool packed_q8 = (sg_gate.cfg & 64u) != 0u;
+    if (!compact_ind && !packed_q8) {
         if (tid < slots && !*stop) {
             uint my_id = tg_ids[tid];
             uint before = 0, after = slots, total = 0;
@@ -238,6 +240,48 @@ kernel void resident_select_match_256(constant ResidentMoE &s [[buffer(0)]],
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (packed_q8) {
+        // K4 consumes half operands. Convert the 16 x 2048 activations once
+        // here, after routing in FP32. Down reuses the same memory only after
+        // the gate/up barrier. No extra scratch allocation or kernel launch.
+        if (!*stop) {
+            auto x4 = reinterpret_cast<device const float4 *>(x);
+            for (uint i = tid; i < 16u * 512u; i += n_threads) packed_input[i] = half4(x4[i]);
+        }
+        // One 512-thread group handles all 16 rows. Threads 0..255 own the
+        // routed experts. Thread 256 adds all 16 slots of the shared expert.
+        // Sort each expert's slots by token as in the original match chain.
+        // Each job packs at most four uint8 slots. Even with no repeated
+        // routes this fits in 8 + 2*(16*8+4) of the 1024 reserved words.
+        if (tid <= 256u && !*stop) {
+            uint mask = tid == 256u ? 0xffffu : atomic_load_explicit(&tg_tmask[tid], memory_order_relaxed);
+            if (mask) {
+                uint n_jobs = (popcount(mask) + 3u) / 4u;
+                uint job = atomic_fetch_add_explicit(&tg_u0, n_jobs, memory_order_relaxed);
+                while (mask) {
+                    uint ids4 = 0u, n = min(4u, popcount(mask));
+                    for (uint i = 0u; i < n; ++i) {
+                        uint tok = ctz(mask);
+                        mask &= mask - 1u;
+                        uint slot = tid == 256u ? tok * 9u : uint(tg_slot_map[tid * 16u + tok]);
+                        ids4 |= slot << (8u * i);
+                    }
+                    matches[8u + 2u * job] = n;
+                    matches[9u + 2u * job] = ids4;
+                    ++job;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            uint jobs = atomic_load_explicit(&tg_u0, memory_order_relaxed);
+            // One threadgroup per gate/up row. Down uses four SIMDs per
+            // threadgroup, each computing one pair of adjacent output rows.
+            matches[0] = jobs ? s.hidden : 0u;     matches[1] = jobs; matches[2] = jobs ? 1u : 0u;
+            matches[4] = jobs ? s.width / 8u : 0u; matches[5] = jobs; matches[6] = jobs ? 1u : 0u;
+        }
+        return;
+    }
     if (!*stop) {
         for (uint e = tid; e < 256u; e += n_threads) {
             uint m = atomic_load_explicit(&tg_tmask[e], memory_order_relaxed);
@@ -2374,7 +2418,7 @@ inline bool resident_match_q8_k4(constant ResidentMoE &s) {
     return (s.flags & 8u) != 0u && s.width == 2048u && s.hidden == 512u;
 }
 
-template <uint N>
+template <uint N, bool PackedInput = false>
 inline void resident_q8_gu_k4_partial(ResidentPlane plane, device const float *x,
                                       thread const uint (&tokens)[N], uint row,
                                       uint lane, uint part, thread float (&sum)[N][2]) {
@@ -2386,6 +2430,7 @@ inline void resident_q8_gu_k4_partial(ResidentPlane plane, device const float *x
     Seq8Row up = seq8_row(u, us, us + elems / 64u, cols, row);
     Seq8Row gate = seq8_row(g, gs, gs + elems / 64u, cols, row);
     auto x4 = reinterpret_cast<device const float4 *>(x);
+    auto xh = reinterpret_cast<device const half4 *>(x);
     uint start = part * 512u;
     for (uint col = start; col < start + 512u; col += 256u) {
         uint wi = (col >> 3) + lane, gi = (col >> 6) + (lane >> 3);
@@ -2399,8 +2444,8 @@ inline void resident_q8_gu_k4_partial(ResidentPlane plane, device const float *x
         #pragma clang loop unroll(full)
         for (uint i = 0; i < N; ++i) {
             ulong off = ulong(tokens[i]) * (cols / 4u) + (col >> 2) + lane * 2u;
-            half4 xa = half4(x4[off]);
-            half4 xb = half4(x4[off + 1u]);
+            half4 xa = PackedInput ? xh[off] : half4(x4[off]);
+            half4 xb = PackedInput ? xh[off + 1u] : half4(x4[off + 1u]);
             sum[i][0] += float(dot(ua, xa) + dot(ub, xb));
             sum[i][1] += float(dot(ga, xa) + dot(gb, xb));
         }
@@ -2741,7 +2786,7 @@ kernel void resident_gate_up_flex(constant ResidentMoE &s [[buffer(0)]],
     }
 }
 
-template <uint N>
+template <uint N, bool FixedQ8 = false>
 inline void resident_down_flex_n(constant ResidentMoE &s, ResidentPlane plane,
                                  bool use_q8, bool use_g32, bool use_q5,
                                  device const float *x, device float *y,
@@ -2750,18 +2795,19 @@ inline void resident_down_flex_n(constant ResidentMoE &s, ResidentPlane plane,
     uint tokens[N];
     for (uint i = 0; i < N; ++i) tokens[i] = slots[i] / (s.k + 1u);
     uint row = row_pair * 2u;
-    uint cols4 = s.hidden >> 2;
-    ulong elems = ulong(s.hidden) * s.width;
+    uint hidden = FixedQ8 ? 512u : s.hidden;
+    uint cols4 = hidden >> 2;
+    ulong elems = ulong(hidden) * (FixedQ8 ? 2048u : s.width);
     device const float4 *x4 = reinterpret_cast<device const float4 *>(x);
     float sum[N][2] = {};
 
-    if (use_q8) {
+    if (FixedQ8 || use_q8) {
         uint lg = lane >> 3;
-        ulong ps = s.hidden >> 6;
+        ulong ps = hidden >> 6;
         device const uchar4 *w4 = reinterpret_cast<device const uchar4 *>(plane.down) + ulong(row) * cols4;
         device const ushort *sb = reinterpret_cast<device const ushort *>(reinterpret_cast<device const uchar *>(plane.down) + elems);
         device const ushort *sc = sb + ulong(row) * ps, *bi = sb + elems / 64u + ulong(row) * ps;
-        for (uint col = 0; col < s.hidden; col += 256u) {
+        for (uint col = 0; col < hidden; col += 256u) {
             uint c4 = (col >> 2) + lane * 2u;
             uint gi = (col >> 6) + lg;
             uchar4 a0 = w4[c4], b0 = w4[c4 + 1u];
@@ -2850,6 +2896,62 @@ inline void resident_down_flex_n(constant ResidentMoE &s, ResidentPlane plane,
             }
         }
     }
+}
+
+// Both indirect dispatches read the same packed slots. Keep the K4
+// gate/up reduction and FP32 down projection in the same order as Flex.
+template <uint N, bool GateUp>
+inline void resident_q8_packed_rows(constant ResidentMoE &s, ResidentPlane plane,
+                                    uint ids4, device const float *x, device float *y,
+                                    device atomic_uint *invalid, uint row, uint lane, uint sg,
+                                    threadgroup float (*partials)[4][2]) {
+    uint slots[N];
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < N; ++i) slots[i] = (ids4 >> (8u * i)) & 255u;
+    if (GateUp) {
+        uint tokens[N];
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < N; ++i) tokens[i] = slots[i] / 9u;
+        float sum[N][2] = {};
+        resident_q8_gu_k4_partial<N, true>(plane, x, tokens, row, lane, sg, sum);
+        resident_q8_gu_finish<N>(s, y, invalid, row, lane, sg, slots, sum, partials);
+    } else {
+        resident_down_flex_n<N, true>(s, plane, true, false, false, x, y, invalid, slots, row, lane);
+    }
+}
+
+template <bool GateUp>
+inline void resident_q8_packed_job(constant ResidentMoE &s, constant ResidentPlane *selected,
+                                   constant uint *matches, device const float *x, device float *y,
+                                   device atomic_uint *invalid, uint job, uint row, uint lane, uint sg,
+                                   threadgroup float (*partials)[4][2]) {
+    uint n = matches[8u + 2u * job], ids4 = matches[9u + 2u * job];
+    ResidentPlane plane = selected[ids4 & 255u];
+    if (n == 1u) resident_q8_packed_rows<1, GateUp>(s, plane, ids4, x, y, invalid, row, lane, sg, partials);
+    else if (n == 2u) resident_q8_packed_rows<2, GateUp>(s, plane, ids4, x, y, invalid, row, lane, sg, partials);
+    else if (n == 3u) resident_q8_packed_rows<3, GateUp>(s, plane, ids4, x, y, invalid, row, lane, sg, partials);
+    else resident_q8_packed_rows<4, GateUp>(s, plane, ids4, x, y, invalid, row, lane, sg, partials);
+}
+
+kernel void resident_gate_up_q8_packed(constant ResidentMoE &s [[buffer(0)]],
+                                        constant ResidentPlane *selected [[buffer(1)]],
+                                        constant uint *matches [[buffer(2)]],
+                                        device const float *x [[buffer(3)]], device float *y [[buffer(4)]],
+                                        constant uint &stop [[buffer(5)]], device atomic_uint *invalid [[buffer(7)]],
+                                        uint2 group [[threadgroup_position_in_grid]],
+                                        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partials[4][4][2];
+    if (!stop) resident_q8_packed_job<true>(s, selected, matches, x, y, invalid, group.y, group.x, lane, sg, partials);
+}
+
+kernel void resident_down_q8_packed(constant ResidentMoE &s [[buffer(0)]],
+                                     constant ResidentPlane *selected [[buffer(1)]],
+                                     constant uint *matches [[buffer(2)]],
+                                     device const float *x [[buffer(3)]], device float *y [[buffer(4)]],
+                                     constant uint &stop [[buffer(5)]], device atomic_uint *invalid [[buffer(7)]],
+                                     uint2 group [[threadgroup_position_in_grid]],
+                                     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (!stop) resident_q8_packed_job<false>(s, selected, matches, x, y, invalid, group.y, 4u * group.x + sg, lane, sg, nullptr);
 }
 
 kernel void resident_down_flex(constant ResidentMoE &s [[buffer(0)]],

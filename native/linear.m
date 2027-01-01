@@ -195,9 +195,13 @@ static void report(char *error, size_t capacity, NSString *message) {
     id<MTLComputePipelineState> u4_nax_f16_64;
     id<MTLComputePipelineState> u4_nax_inline_f16_128;
     id<MTLComputePipelineState> qsa_score_blocks_nax;
+    id<MTLComputePipelineState> qsa_score_q8_tile;
+    id<MTLComputePipelineState> qsa_union_q8_pairs;
     id<MTLComputePipelineState> gqa_qsa_sparse_split_nax;
     id<MTLComputePipelineState> resident_down_nax;
     id<MTLComputePipelineState> resident_gate_up_q8_k4;
+    id<MTLComputePipelineState> resident_gate_up_q8_packed;
+    id<MTLComputePipelineState> resident_down_q8_packed;
     id<MTLBuffer> nax_scratch;
     id<MTLBuffer> quant_scratch;
     id<MTLBuffer> qsa_scores;
@@ -536,6 +540,32 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
             } else if (q8_error) {
                 fprintf(stderr, "resident_gate_up_q8_k4 unavailable, using flex: %s\n",
                         q8_error.localizedDescription.UTF8String);
+            }
+        }
+        const char *wide_env = getenv("INFERRAX_Q8_WIDE_PREFILL");
+        bool wide_prefill = wide_env && !strcmp(wide_env, "1");
+        if (wide_prefill) {
+            id<MTLFunction> fn = [library newFunctionWithName:@"qsa_score_q8_tile"];
+            id<MTLComputePipelineState> score = fn ? [device newComputePipelineStateWithFunction:fn error:nil] : nil;
+            if (score && score.threadExecutionWidth == SimdWidth && score.maxTotalThreadsPerThreadgroup >= 128) {
+                linear->qsa_score_q8_tile = score;
+            }
+            id<MTLFunction> pair_fn = [library newFunctionWithName:@"qsa_union_q8_pairs"];
+            id<MTLComputePipelineState> pairs = pair_fn ? [device newComputePipelineStateWithFunction:pair_fn error:nil] : nil;
+            if (pairs && pairs.threadExecutionWidth == SimdWidth && pairs.maxTotalThreadsPerThreadgroup >= 256 &&
+                pairs.staticThreadgroupMemoryLength <= device.maxThreadgroupMemoryLength) {
+                linear->qsa_union_q8_pairs = pairs;
+            }
+        }
+        if (wide_prefill && linear->resident_gate_up_q8_k4) {
+            id<MTLFunction> g = [library newFunctionWithName:@"resident_gate_up_q8_packed"];
+            id<MTLFunction> d = [library newFunctionWithName:@"resident_down_q8_packed"];
+            id<MTLComputePipelineState> gu = g ? [device newComputePipelineStateWithFunction:g error:nil] : nil;
+            id<MTLComputePipelineState> dn = d ? [device newComputePipelineStateWithFunction:d error:nil] : nil;
+            if (gu && dn && gu.threadExecutionWidth == SimdWidth && dn.threadExecutionWidth == SimdWidth &&
+                gu.maxTotalThreadsPerThreadgroup >= 128 && dn.maxTotalThreadsPerThreadgroup >= 128) {
+                linear->resident_gate_up_q8_packed = gu;
+                linear->resident_down_q8_packed = dn;
             }
         }
         // Fast-Math prefill & NAX library (Metal 4.1 / 4.0 MPP or Metal 3.2 simdgroup_matrix).

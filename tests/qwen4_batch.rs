@@ -2311,6 +2311,57 @@ fn qwen4_resident_moe_q8_production_shape_matches_unfused() {
     check_qwen4_resident_moe_512(true);
 }
 
+fn check_q8_prefill_tiles(warm: &Checkpoint, prefix: &[u32], tail: &[u32]) {
+    // Run with INFERRAX_Q8_WIDE_PREFILL=1 to exercise paired QSA and the
+    // compact expert grid. A 13-token hit leaves both image edges and the
+    // final text tile unaligned. Compare to real eight-row submissions.
+    use inferrax::vision::{ImageSpan, PromptMultimodal};
+    for images in [false, true] {
+        let mm = images.then(|| {
+            let spans = [28, 52].map(|start| ImageSpan {
+                start, grid_thw: [1, 4, 4], n_tokens: 4, out_hidden: 2048, hash: start as u64,
+                embeds: (0..4 * 2048).map(|i| ((i + start) % 37) as f32 / 37.).collect::<Vec<_>>().into(),
+            });
+            std::sync::Arc::new(PromptMultimodal::build(prefix.len(), spans.into(), 2, [8, 12, 12], true, 32))
+        });
+        let mut wide = warm.decoder().unwrap();
+        let mut narrow = warm.decoder().unwrap();
+        for dec in [&mut wide, &mut narrow] {
+            dec.set_multimodal(mm.clone());
+            dec.advance(&prefix[..13]).unwrap();
+        }
+        let mut suffix = &prefix[13..];
+        let before = warm.metal_waits();
+        let mut got = wide.prefill(suffix).unwrap();
+        // One submission per tile and one for the head. The ordinary
+        // 16-row path uses five tiles. With pairing enabled, short tiles
+        // cover both images and the 16-row text tile at 61..77 resumes.
+        let tiles = match (std::env::var("INFERRAX_Q8_WIDE_PREFILL").as_deref(), images) {
+            (Ok("1"), true) => 8,
+            (Ok("1"), false) => 6,
+            _ => 5,
+        };
+        assert_eq!(warm.metal_waits() - before, tiles + 1, "Q8 images={images}");
+        while suffix.len() > 8 {
+            narrow.advance(&suffix[..8]).unwrap();
+            suffix = &suffix[8..];
+        }
+        let mut want = narrow.prefill(suffix).unwrap();
+        for (step, token) in [None, Some(tail[0]), Some(tail[1])].into_iter().enumerate() {
+            if let Some(token) = token {
+                got = wide.step(token).unwrap();
+                want = narrow.step(token).unwrap();
+            }
+            assert_eq!(wide.position(), Some(prefix.len() + step));
+            assert_eq!(wide.position(), narrow.position());
+            assert_eq!(got.len(), want.len());
+            assert_eq!(greedy_token(&got).unwrap(), greedy_token(&want).unwrap());
+            assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 3e-2),
+                "Q8 images={images}, step={step}: {got:?} vs {want:?}");
+        }
+    }
+}
+
 fn check_qwen4_resident_moe_512(q8: bool) {
     // 1-layer Qwen4 fixture with REAL Qwen4-35B-A3B MoE & QSA dimensions:
     // hidden_size=2048, moe_intermediate_size=512, num_experts=256, k=8, indexer_n_heads=16, D=128.
@@ -2480,6 +2531,7 @@ fn check_qwen4_resident_moe_512(q8: bool) {
         warm.set_expert_cache_bytes(1024 << 20).unwrap();
         assert_eq!(warm.prewarm_experts(), 3);
         let reads = warm.expert_stats().unwrap().bytes_read;
+        check_q8_prefill_tiles(&warm, &prefix, &tail);
         for span in 1..=tail.len() {
             let mut dec = warm.decoder().unwrap();
             dec.advance(&prefix).unwrap();

@@ -7,7 +7,7 @@ mod prefill;
 
 use crate::checkpoint::Checkpoint;
 use crate::linear::NativeProjection;
-use crate::linear::attention::{CachedFinalBindings, CachedPleBindings, CachedRouteBindings, FinalOut, FinalSpec, LogPool, MAX_ROUTED_ROWS, MropeChunk, PleBinding, PleCompactItem, PleRoute, PleState, Route, RoutedInput, State, TreeMeta};
+use crate::linear::attention::{CachedFinalBindings, CachedPleBindings, CachedRouteBindings, FinalOut, FinalSpec, LogPool, MAX_ROUTED_ROWS, MropeChunk, PleBinding, PleCompactItem, PleRoute, PleState, Route, RoutedInput, RoutedSpan, State, TreeMeta};
 use crate::qwen::{self, dim};
 use crate::sampling::HeadRow;
 use crate::vision::PromptMultimodal;
@@ -691,7 +691,7 @@ impl Qwen4 {
             let xs: Vec<&[f32]> = streams.iter().map(Vec::as_slice).collect();
             let mut seq = [(&mut self.layers[i..end], tokens)];
             let (advanced, batch, layer_caps, fout) = routed_span(
-                c, &mut seq, &xs, &[start], eps, i, cap_ids, final_spec, None, Some(tree),
+                c, &mut seq, &xs, &[start], eps, i, cap_ids, final_spec, RoutedSpan::Tree(tree),
             )?;
             if advanced == 0 {
                 return Ok(None);
@@ -876,6 +876,7 @@ impl Qwen4 {
         rows: &mut [(&mut Self, &[u32], usize, Option<&PromptMultimodal>)],
         capture_layers: Option<&[usize]>,
         head: Option<Head<'_>>,
+        paired_prefill: bool,
     ) -> Vec<Result<BatchOut, String>>
     {
         let count = match rows {
@@ -929,7 +930,7 @@ impl Qwen4 {
                 let res = {
                     let mut seq = [(&mut state.layers[..], *tokens)];
                     let xs = [embed_buf.as_slice()];
-                    routed_span(c, &mut seq, &xs, &[*start], eps, 0, cap_ids, final_spec, mrope, None)
+                    routed_span(c, &mut seq, &xs, &[*start], eps, 0, cap_ids, final_spec, RoutedSpan::Sequence(mrope))
                 };
                 state.embed_buf = embed_buf;
                 match res {
@@ -1089,7 +1090,8 @@ impl Qwen4 {
                     let final_spec = if end == count {
                         build_final_spec(c, final_base, final_ids, lm_head_id, Some(&cached_final), head, final_cap_slot.is_some(), need_pre).ok().flatten()
                     } else { None };
-                    match routed_span(c, &mut layers, &xs, &starts, eps, i, cap_ids, final_spec, mrope, None) {
+                    let mode = if paired_prefill { RoutedSpan::PairedQ8(mrope) } else { RoutedSpan::Sequence(mrope) };
+                    match routed_span(c, &mut layers, &xs, &starts, eps, i, cap_ids, final_spec, mode) {
                         Ok((0, _, _, _)) => continue, // no submission, eligible for the ordinary path
                         Ok((advanced, batch, layer_caps, final_out)) => {
                             for (slot, data) in layer_caps {
@@ -1473,7 +1475,7 @@ fn mix_active(c: &Checkpoint, base: &str, spans: &mut [Vec<Result<Vec<f32>, Stri
 
 fn routed_span(c: &Checkpoint, sequences: &mut [(&mut [Layer], &[u32])], streams: &[&[f32]], starts: &[usize], eps: f32,
                first_layer: usize, capture_layers: &[usize], final_spec: Option<FinalSpec<'_>>,
-               mrope: Option<MropeChunk<'_>>, tree: Option<&TreeMeta>)
+               mode: RoutedSpan<'_>)
     -> Result<(usize, Vec<RoutedInput>, Vec<(usize, Vec<f32>)>, Option<FinalOut>), String>
 {
     let batch_size = sequences.len();
@@ -1494,7 +1496,7 @@ fn routed_span(c: &Checkpoint, sequences: &mut [(&mut [Layer], &[u32])], streams
             if batch_size == 1 {
                 let (layers, tokens) = &sequences[0];
                 let ple = layers[j].ple.as_ref().ok_or("inconsistent PLE layer across batch")?;
-                let (embeds, ng) = if let Some(tm) = tree {
+                let (embeds, ng) = if let RoutedSpan::Tree(tm) = mode {
                     ple.peek_embeddings_tree(c, tokens, &tm.parent[..tokens.len()])?
                 } else {
                     ple.peek_embeddings(c, tokens)?
@@ -1546,11 +1548,7 @@ fn routed_span(c: &Checkpoint, sequences: &mut [(&mut [Layer], &[u32])], streams
     }
     let slabs = cache.as_deref().map_or(&[][..], |c| c.slab_handles());
     let tail = (routes.len() == total_layers).then_some(final_spec).flatten();
-    let (advanced, rows, final_out) = if let Some(tm) = tree {
-        State::routed_tree(c.gpu()?, &mut routes, streams, starts[0], eps, slabs, tail, tm)
-    } else {
-        State::routed(c.gpu()?, &mut routes, streams, starts, eps, slabs, tail, mrope)
-    }
+    let (advanced, rows, final_out) = State::routed(c.gpu()?, &mut routes, streams, starts, eps, slabs, tail, mode)
         .map_err(|e| format!("Qwen4 at positions {}..{}: {e}", starts[0], starts[0] + span))?;
     drop(cache);
     let any_selected = routes[..advanced].iter().any(|r| {

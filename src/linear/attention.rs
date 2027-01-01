@@ -53,6 +53,14 @@ pub(crate) struct MropeChunk<'a> {
     pub axis_bits: [u64; 2],
 }
 
+// Verification trees cannot be split into independent prefill tiles.
+#[derive(Clone, Copy)]
+pub(crate) enum RoutedSpan<'a> {
+    Sequence(Option<MropeChunk<'a>>),
+    PairedQ8(Option<MropeChunk<'a>>),
+    Tree(&'a TreeMeta),
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct QsaShape {
@@ -608,7 +616,7 @@ unsafe extern "C" {
         handle: *mut c_void, layers: *const AttentionLayer, depth: usize,
         inputs: *const *const f32, outputs: *const *mut f32, count: usize,
         slabs: *const *mut c_void, slab_count: usize,
-        tail: *mut FinalTail, tree: *const TreeMeta,
+        tail: *mut FinalTail, tree: *const TreeMeta, paired_prefill: bool,
         advanced: *mut usize, error: *mut c_char, capacity: usize,
     ) -> bool;
     fn emlx_attention_apply(
@@ -1303,25 +1311,14 @@ impl State {
     /// miss advances. Its final post-attention residual is the host fallback.
     pub(crate) fn routed(gpu: &Linear, layers: &mut [Route<'_>], streams: &[&[f32]], starts: &[usize], eps: f32,
                          slabs: &[*mut c_void], final_spec: Option<FinalSpec<'_>>,
-                         mrope: Option<MropeChunk<'_>>)
+                         mode: RoutedSpan<'_>)
         -> Result<(usize, Vec<RoutedInput>, Option<FinalOut>), String>
     {
-        Self::routed_inner(gpu, layers, streams, starts, eps, slabs, final_spec, mrope, None)
-    }
-
-    pub(crate) fn routed_tree(gpu: &Linear, layers: &mut [Route<'_>], streams: &[&[f32]], pos: usize, eps: f32,
-                              slabs: &[*mut c_void], final_spec: Option<FinalSpec<'_>>,
-                              tree: &TreeMeta)
-        -> Result<(usize, Vec<RoutedInput>, Option<FinalOut>), String>
-    {
-        Self::routed_inner(gpu, layers, streams, &[pos], eps, slabs, final_spec, None, Some(tree))
-    }
-
-    fn routed_inner(gpu: &Linear, layers: &mut [Route<'_>], streams: &[&[f32]], starts: &[usize], eps: f32,
-                    slabs: &[*mut c_void], final_spec: Option<FinalSpec<'_>>,
-                    mrope: Option<MropeChunk<'_>>, tree: Option<&TreeMeta>)
-        -> Result<(usize, Vec<RoutedInput>, Option<FinalOut>), String>
-    {
+        let (mrope, tree, paired_prefill) = match mode {
+            RoutedSpan::Sequence(mm) => (mm, None, false),
+            RoutedSpan::PairedQ8(mm) => (mm, None, true),
+            RoutedSpan::Tree(tm) => (None, Some(tm), false),
+        };
         if !(1..=MAX_ROUTED_ROWS).contains(&streams.len()) || !(1..=Self::MAX_DEPTH).contains(&layers.len()) || !eps.is_finite() || eps <= 0. {
             return Err("invalid Qwen4 routed span".into());
         }
@@ -1725,7 +1722,7 @@ impl State {
         let ok = unsafe {
             emlx_attention_apply_tree(gpu.handle.as_ptr(), descriptors.as_ptr(), descriptors.len(),
                 in_ptrs.as_ptr(), out_ptrs.as_ptr(), n_rows, slabs.as_ptr(), slabs.len(),
-                tail_ptr, tree_ptr, &mut advanced, scratch.error_buf.as_mut_ptr().cast(), scratch.error_buf.len())
+                tail_ptr, tree_ptr, paired_prefill, &mut advanced, scratch.error_buf.as_mut_ptr().cast(), scratch.error_buf.len())
         };
         let n_desc = descriptors.len();
         descriptors.clear();
