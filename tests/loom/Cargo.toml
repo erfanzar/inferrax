@@ -1,0 +1,13 @@
+[package]
+name = "inferrax-loom"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.87"
+publish = false
+
+[[test]]
+name = "resident"
+path = "resident.rs"
+
+[dev-dependencies]
+loom = "0.7.3"

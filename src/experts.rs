@@ -2,8 +2,11 @@
 //! Payload reservations include queued, loading and completed entries. Caller-held `Rc`s,
 //! allocator overhead and metadata are outside that budget. No routing or prediction occurs.
 
+mod resident;
+
 use crate::linear::{ExpertBuffer, FreeSlabSlices, Linear, Packed, Slab};
 use half::{bf16, f16};
+use resident::ResidentBytes;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -33,7 +36,7 @@ pub struct ExpertStats {
 struct Shared {
     stopping: AtomicBool,
     bytes_read: AtomicUsize,
-    resident: AtomicUsize,
+    resident: ResidentBytes,
 }
 
 #[derive(Debug)]
@@ -215,11 +218,7 @@ impl ExpertCache {
                         }
                     };
                     let result = read_job(&worker_files, &mut job, &worker_shared);
-                    let resident = if result.is_ok() { job.bytes } else { 0 };
-                    worker_shared.resident.fetch_add(resident, Ordering::Relaxed);
-                    if job.result.send(result).is_err() {
-                        worker_shared.resident.fetch_sub(resident, Ordering::Relaxed);
-                    }
+                    worker_shared.resident.publish(job.bytes, result, |result| job.result.send(result).is_ok());
                 })
                 .map_err(|error| format!("spawn expert reader: {error}"))?;
             workers.push(handle);
@@ -475,7 +474,7 @@ impl ExpertCache {
         *kg = kg.wrapping_add(1);
         self.reserved += bytes;
         *self.class_bytes.entry(bytes).or_insert(0) += bytes;
-        self.shared.resident.fetch_add(bytes, Ordering::Relaxed);
+        self.shared.resident.add(bytes);
         self.append(slot);
         Ok(true)
     }
@@ -1529,7 +1528,7 @@ impl ExpertCache {
     pub(crate) fn stats(&self) -> ExpertStats {
         ExpertStats {
             bytes_read: self.shared.bytes_read.load(Ordering::Relaxed),
-            resident_bytes: self.shared.resident.load(Ordering::Relaxed),
+            resident_bytes: self.shared.resident.get(),
             ..self.counters
         }
     }
@@ -1636,7 +1635,7 @@ impl ExpertCache {
             *cb = cb.saturating_sub(entry.bytes);
         }
         if matches!(entry.state, State::Ready(_)) {
-            self.shared.resident.fetch_sub(entry.bytes, Ordering::Relaxed);
+            self.shared.resident.remove(entry.bytes);
         }
         if entry.expert < MAX_RESIDENT_EXPERTS {
             if let Some(table) = self.ready_addrs.get_mut(&entry.key) {
