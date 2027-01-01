@@ -398,6 +398,35 @@ pub enum CliCommand {
     },
 }
 
+/// Whether `-h`/`--help` appears as a flag in `args`. A help token right
+/// after a flag that takes a separate value is that flag's value, matching
+/// how `take_val` consumes it in the subcommand parsers, so
+/// `--system --help` sets a system prompt instead of printing help. The
+/// `--flag=value` spelling never reaches here as a bare help token.
+fn help_requested(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return true,
+            // Every flag in the parsers below that takes a separate value.
+            "--model" | "-m" | "--harness" | "--host" | "--port" | "--model-name"
+            | "--shared-cache-mib" | "--expert-cache-mib" | "--expert-cap"
+            | "--max-sequences" | "--concurrency" | "--max-concurrency" | "--cc"
+            | "--max-model-len" | "--token-budget" | "--lookahead" | "--draft" | "--lora"
+            | "--draft-format" | "--draft-clip" | "--thinking" | "--effort"
+            | "--prefix-cache-entries" | "--prefix-cache-dir" | "--prefix-cache-disk-size"
+            | "--prefix-cache-disk-gb" | "--prefix-cache-min-tokens"
+            | "--prefix-cache-key-file" | "--kv-cache" | "--quant" | "--model-format"
+            | "--act-quant" | "--revision" | "--max-tokens" | "--system" | "--src"
+            | "--out" | "-o" | "--shard-size" | "--push" | "--message" | "--repo"
+            | "--filter" | "--dir" => i += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Parse CLI arguments (excluding `argv[0]`) into a structured [`CliCommand`].
 pub fn parse_cli_args(raw_args: &[String]) -> Result<CliCommand, String> {
     if raw_args.is_empty() {
@@ -430,7 +459,7 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliCommand, String> {
     // Subcommand-specific `--help` / `-h`.
     if !first.starts_with('-')
         && before_sep.len() >= 2
-        && before_sep[1..].iter().any(|a| a == "-h" || a == "--help")
+        && help_requested(&before_sep[1..])
     {
         return Ok(CliCommand::Help(Some(first.to_owned())));
     }
@@ -438,7 +467,7 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliCommand, String> {
     // Top-level flag invocation (e.g. `inferrax --model erfanzar/Qwen4-rax --harness xerxes ...`)
     // defaults directly to `serve` mode!
     if first.starts_with('-') {
-        if before_sep.iter().any(|a| a == "-h" || a == "--help") {
+        if help_requested(before_sep) {
             return Ok(CliCommand::Help(None));
         }
         return parse_serve_args(raw_args).map(CliCommand::Serve);
@@ -1319,4 +1348,46 @@ pub fn parse_cache_args(raw: &[String]) -> Result<CacheArgs, String> {
         i += 1;
     }
     Ok(CacheArgs { action, dir })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(raw: &[&str]) -> Vec<String> {
+        raw.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn help_token_as_flag_value_is_consumed_as_the_value() {
+        match parse_cli_args(&args(&["chat", "--model", "m", "--system", "--help"])).unwrap() {
+            CliCommand::Chat(chat) => assert_eq!(chat.system_prompt.as_deref(), Some("--help")),
+            other => panic!("expected chat, got {other:?}"),
+        }
+        match parse_cli_args(&args(&["serve", "--model", "m", "--model-name", "-h"])).unwrap() {
+            CliCommand::Serve(serve) => assert_eq!(serve.model_name.as_deref(), Some("-h")),
+            other => panic!("expected serve, got {other:?}"),
+        }
+        match parse_cli_args(&args(&["pack", "src", "--out", "dst", "--message", "--help"]))
+            .unwrap()
+        {
+            CliCommand::Pack(pack) => assert_eq!(pack.message.as_deref(), Some("--help")),
+            other => panic!("expected pack, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn standalone_help_token_still_requests_help() {
+        for raw in [
+            &["serve", "--help"][..],
+            &["chat", "--offline", "--help"][..],
+            &["serve", "--model", "m", "--help"][..],
+            &["--model", "m", "--help"][..],
+        ] {
+            assert!(
+                matches!(parse_cli_args(&args(raw)).unwrap(), CliCommand::Help(_)),
+                "args={raw:?}"
+            );
+        }
+    }
 }
