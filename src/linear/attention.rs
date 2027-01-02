@@ -803,7 +803,7 @@ impl State {
         let s = shape;
         if !(1..=64).contains(&s.heads) || s.nk == 0 || !s.heads.is_multiple_of(s.nk)
             || !(1..=256).contains(&s.dk) || !(1..=256).contains(&s.dv)
-            || s.conv > 8 || (if s.conv == 0 { s.gate > 3 } else { s.gate > 1 }) || s.rotary > s.dk || s.rotary % 2 != 0
+            || s.conv > 8 || (if s.conv == 0 { s.gate > 4 || (s.gate == 4 && s.dk != 256) } else { s.gate > 1 }) || s.rotary > s.dk || s.rotary % 2 != 0
             || (s.conv == 0 && s.dk != s.dv) || s.pos != 0
             || !s.eps.is_finite() || s.eps <= 0. || !s.theta.is_finite() || s.theta <= 0.
         {
@@ -921,6 +921,7 @@ impl State {
     fn gqa_token_bytes(&self) -> usize {
         let (nk, dk) = (self.shape.nk as usize, self.shape.dk as usize);
         match self.shape.gate {
+            4 => (3 * nk * dk / 2 + 4 * nk + 15) & !15,
             3 => (2 * nk * dk + 4 * nk + 15) & !15,
             2 => 2 * nk * dk * 2,
             _ => 2 * nk * dk * 4,
@@ -2256,6 +2257,34 @@ mod tests {
         }
         assert!(state.step(&gpu, &jobs, &[1.], 2048, 0.).is_err());
         assert_eq!(gpu.waits(), 2048);
+    }
+
+    #[test]
+    fn gyro_k8v4_layout_and_signed_values() {
+        let gpu = Linear::new().unwrap();
+        let mut state = State::new(Shape {
+            nk: 2, heads: 2, dk: 256, dv: 256, conv: 0, gate: 4,
+            rotary: 2, pos: 0, eps: 1e-6, theta: 10000., offset: 0., rope_delta: 0,
+        }, vec![1.; 512]).unwrap();
+        assert_eq!(state.gqa_token_bytes(), 784);
+        let q = vec![0u8; 1024*4];
+        let k = vec![0u8; 512*4];
+        let mut values = vec![0f32; 512];
+        values[0] = -7.;
+        values[1] = 3.;
+        values[510] = 6.;
+        values[511] = -14.;
+        let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let v = bytes(&values);
+        let o = bytes(&[1f32;512]);
+        let mut out = column(&o);
+        out.rows = 1;
+        out.width = 512;
+        let jobs = [column(&q), column(&k), column(&v), out];
+        for pos in 0..3 {
+            let y = state.step(&gpu, &jobs, &[1.], pos, 0.).unwrap();
+            assert!((y[0]+6.).abs() < 0.01, "{y:?}");
+        }
     }
 
     #[test]

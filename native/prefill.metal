@@ -103,17 +103,18 @@ kernel void prefill_kv_int8_to_half(device const uchar *src [[buffer(0)]],
     uint t = pos.y;
     uint nk = dims.y, dk = dims.z;
     if (kh >= nk || t >= dims.x) return;
-    ulong tbase = ulong(t) * dims.w;
+    bool v4=(dims.w>>31)!=0;
+    ulong tbase = ulong(t) * (dims.w&0x7fffffffu);
     ulong width = ulong(nk) * dk;
     device const char *ks = reinterpret_cast<device const char *>(src + tbase + ulong(kh) * dk);
-    device const char *vs = reinterpret_cast<device const char *>(src + tbase + ulong(nk + kh) * dk);
-    device const half *sc = reinterpret_cast<device const half *>(src + tbase + 2ul * width);
+    device const char *vs = reinterpret_cast<device const char *>(src + tbase + width + ulong(kh)*(v4?dk/2u:dk));
+    device const half *sc = reinterpret_cast<device const half *>(src + tbase + gqa_scale_offset(nk,dk,v4?4u:3u));
     float ksc = float(sc[kh]);
     float vsc = float(sc[nk + kh]);
     ulong dbase = ulong(t) * (2ul * width) + ulong(kh) * dk;
     for (uint i = lane; i < dk; i += 32u) {
         dst[dbase + i] = half(float(ks[i]) * ksc);
-        dst[dbase + width + i] = half(float(vs[i]) * vsc);
+        dst[dbase + width + i] = half(float(v4?gqa_nibble((device const uchar*)vs,i):vs[i]) * vsc);
     }
 }
 
@@ -1872,7 +1873,7 @@ kernel void prefill_gqa_prepare(constant PrefillGqaParams &s [[buffer(0)]],
             if (write_f32) dst[width + i] = vv;
             dst_h[width + i] = half(clamp(vv, -65504.0f, 65504.0f));
         }
-        if (s.gate == 3u) {
+        if (s.gate >= 3u) {
             uint kh = h - s.heads;
             float kmax = 0.0f, vmax = 0.0f;
             for (uint i = lane; i < s.dk; i += 32u) {
@@ -1882,21 +1883,23 @@ kernel void prefill_gqa_prepare(constant PrefillGqaParams &s [[buffer(0)]],
             kmax = simd_max(kmax);
             vmax = simd_max(vmax);
             float ks = (kmax > 0.0f) ? (kmax / 127.0f) : 1.0f;
-            float vs = (vmax > 0.0f) ? (vmax / 127.0f) : 1.0f;
+            float vmaxq=s.gate==4u?7.f:127.f;
+            float vs = (vmax > 0.0f) ? (vmax / vmaxq) : 1.0f;
             float iks = (kmax > 0.0f) ? (127.0f / kmax) : 0.0f;
-            float ivs = (vmax > 0.0f) ? (127.0f / vmax) : 0.0f;
+            float ivs = (vmax > 0.0f) ? (vmaxq / vmax) : 0.0f;
             device uchar *kvu = reinterpret_cast<device uchar *>(kv);
-            ulong tbase = ulong(time) * gqa_kv_i8_stride(s.nk, s.dk);
+            ulong tbase = ulong(time) * gqa_kv_i8_stride(s.nk, s.dk,s.gate);
             device char *kd = reinterpret_cast<device char *>(kvu + tbase + ulong(kh) * s.dk);
-            device char *vd = reinterpret_cast<device char *>(kvu + tbase + ulong(s.nk + kh) * s.dk);
+            device char *vd = reinterpret_cast<device char *>(kvu + tbase + width + ulong(kh)*(s.gate==4u?s.dk/2u:s.dk));
             if (lane == 0u) {
-                device half *sc_ptr = reinterpret_cast<device half *>(kvu + tbase + ulong(2u * width));
+                device half *sc_ptr = reinterpret_cast<device half *>(kvu + tbase + gqa_scale_offset(s.nk,s.dk,s.gate));
                 sc_ptr[kh] = half(ks);
                 sc_ptr[s.nk + kh] = half(vs);
             }
             for (uint i = lane; i < s.dk; i += 32u) {
                 kd[i] = char(rint(clamp(float(dst_h[i]) * iks, -127.0f, 127.0f)));
-                vd[i] = char(rint(clamp(float(dst_h[width + i]) * ivs, -127.0f, 127.0f)));
+                if(s.gate==4u){if(i<s.dk/2u)vd[i]=gqa_pack_v(float(dst_h[width+2*i]),float(dst_h[width+2*i+1]),ivs);}
+                else vd[i] = char(rint(clamp(float(dst_h[width + i]) * ivs, -127.0f, 127.0f)));
             }
         }
     }
@@ -1976,7 +1979,7 @@ kernel void prefill_gqa_prepare_mrope(constant PrefillGqaParams &s [[buffer(0)]]
             if (write_f32) dst[width + i] = vv;
             dst_h[width + i] = half(clamp(vv, -65504.0f, 65504.0f));
         }
-        if (s.gate == 3u) {
+        if (s.gate >= 3u) {
             uint kh = h - s.heads;
             float kmax = 0.0f, vmax = 0.0f;
             for (uint i = lane; i < s.dk; i += 32u) {
@@ -1986,21 +1989,23 @@ kernel void prefill_gqa_prepare_mrope(constant PrefillGqaParams &s [[buffer(0)]]
             kmax = simd_max(kmax);
             vmax = simd_max(vmax);
             float ks = (kmax > 0.0f) ? (kmax / 127.0f) : 1.0f;
-            float vs = (vmax > 0.0f) ? (vmax / 127.0f) : 1.0f;
+            float vmaxq=s.gate==4u?7.f:127.f;
+            float vs = (vmax > 0.0f) ? (vmax / vmaxq) : 1.0f;
             float iks = (kmax > 0.0f) ? (127.0f / kmax) : 0.0f;
-            float ivs = (vmax > 0.0f) ? (127.0f / vmax) : 0.0f;
+            float ivs = (vmax > 0.0f) ? (vmaxq / vmax) : 0.0f;
             device uchar *kvu = reinterpret_cast<device uchar *>(kv);
-            ulong tbase = ulong(time) * gqa_kv_i8_stride(s.nk, s.dk);
+            ulong tbase = ulong(time) * gqa_kv_i8_stride(s.nk, s.dk,s.gate);
             device char *kd = reinterpret_cast<device char *>(kvu + tbase + ulong(kh) * s.dk);
-            device char *vd = reinterpret_cast<device char *>(kvu + tbase + ulong(s.nk + kh) * s.dk);
+            device char *vd = reinterpret_cast<device char *>(kvu + tbase + width + ulong(kh)*(s.gate==4u?s.dk/2u:s.dk));
             if (lane == 0u) {
-                device half *sc_ptr = reinterpret_cast<device half *>(kvu + tbase + ulong(2u * width));
+                device half *sc_ptr = reinterpret_cast<device half *>(kvu + tbase + gqa_scale_offset(s.nk,s.dk,s.gate));
                 sc_ptr[kh] = half(ks);
                 sc_ptr[s.nk + kh] = half(vs);
             }
             for (uint i = lane; i < s.dk; i += 32u) {
                 kd[i] = char(rint(clamp(float(dst_h[i]) * iks, -127.0f, 127.0f)));
-                vd[i] = char(rint(clamp(float(dst_h[width + i]) * ivs, -127.0f, 127.0f)));
+                if(s.gate==4u){if(i<s.dk/2u)vd[i]=gqa_pack_v(float(dst_h[width+2*i]),float(dst_h[width+2*i+1]),ivs);}
+                else vd[i] = char(rint(clamp(float(dst_h[width + i]) * ivs, -127.0f, 127.0f)));
             }
         }
     }

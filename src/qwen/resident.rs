@@ -96,6 +96,8 @@ impl Block {
                     gate: match c.kv_cache() {
                         crate::checkpoint::KvCacheMode::Fp32 => 1,
                         crate::checkpoint::KvCacheMode::Fp16 => 2,
+                        crate::checkpoint::KvCacheMode::Int8 if c.gyro.is_some() && config.d == 256
+                            && std::env::var_os("IR_GYRO_K8V4").is_some() => 4,
                         crate::checkpoint::KvCacheMode::Int8 => 3,
                     },
                     rotary: config.rotary as u32, pos: 0,

@@ -1058,12 +1058,12 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                 }
                 kv_half_buf = a->kv_h;
                 if (desc->shape.pos > 0) {
-                    if (desc->shape.gate == 3u && a->pso_kv_int8_to_half) {
+                    if (desc->shape.gate >= 3u && a->pso_kv_int8_to_half) {
                         uint32_t dims[4] = {
                             desc->shape.pos,
                             desc->shape.nk,
                             desc->shape.dk,
-                            (uint32_t)gqa_kv_token_bytes(desc->shape),
+                            (uint32_t)gqa_kv_token_bytes(desc->shape) | (desc->shape.gate==4u ? 0x80000000u : 0u),
                         };
                         [enc setComputePipelineState:a->pso_kv_int8_to_half];
                         [enc setBuffer:mem offset:0 atIndex:0];
@@ -1541,7 +1541,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                 bool qsa_nax_allowed = (!qn_env || qn_env[0] != '0');
                 uint32_t ratio = (s.nk > 0 && (s.heads % s.nk) == 0) ? (s.heads / s.nk) : 1u;
                 bool slab_use_union4 = (slab_sparse && qsa_nax_allowed &&
-                                        (s.gate == 2u || s.gate == 3u) && s.dk == 256u && desc->qsa.compress_ratio == 4u &&
+                                        (s.gate == 2u || s.gate >= 3u) && s.dk == 256u && desc->qsa.compress_ratio == 4u &&
                                         ratio == 8u && desc->qsa.block_topk <= 512u &&
                                         a->pso_qsa_union_blocks != nil && a->pso_gqa_qsa_union_nax != nil);
                 uint32_t q_grp = slab_use_union4 ? 16u : (((ratio % 8u) == 0) ? 8u : ((ratio % 4u) == 0) ? 4u : 1u);
@@ -1582,12 +1582,12 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                     size_t qk_h_row_bytes = qk_row_bytes / 2u;
                     size_t q_row_bytes = (size_t)2u * s.heads * s.dk * sizeof(float);
                     size_t out_row_bytes = (size_t)s.heads * s.dk * sizeof(float);
-                    bool use_kv_shared = ((s.gate == 2u || s.gate == 3u) && s.dk == 256u && qsa.compress_ratio == 4u &&
+                    bool use_kv_shared = ((s.gate == 2u || s.gate >= 3u) && s.dk == 256u && qsa.compress_ratio == 4u &&
                                           s.nk > 0u && (s.heads % s.nk) == 0u && (s.heads / s.nk) <= 8u &&
                                           a->pso_gqa_qsa_sparse_kv != nil);
                     AttentionShape s_qsa = s;
                     id<MTLBuffer> qsa_kv_buf = mem;
-                    if (s.gate == 3u) {
+                    if (s.gate >= 3u) {
                         s_qsa.gate = 2u;
                         qsa_kv_buf = kv_half_buf;
                     }

@@ -1,6 +1,6 @@
 # Qwen3.8 Flash Next on Apple Silicon
 
-Experimental text inference for the Gyro-M 48-layer TQ2_T GGUF with external Q8_0 PLE. The model ID is `qwen38_flash_next` with text decoder `qwen38_flash_next_text`. The implementation reuses the four-stream decoder, GDN and indexed attention, with 512 experts per layer and top-10 routing plus a shared expert. Other quantizations, vision, speculative decoding and production deployment are outside this test.
+Experimental text inference for the Gyro-M 48-layer TQ2_T GGUF with external Q8_0 PLE. The model ID is `qwen38_flash_next` with text decoder `qwen38_flash_next_text`. The implementation reuses the four-stream decoder, GDN and indexed attention, with 512 experts per layer and top-10 routing plus a shared expert. Other expert quantizations, vision and production deployment are outside this test.
 
 ## Prepare once
 
@@ -25,7 +25,7 @@ target/release/inferrax serve --model "$MODEL" --offline --cc 1 \
   --host 127.0.0.1 --port 18095 --no-disk-cache --prefix-cache-entries 0
 ```
 
-Use /health and /v1/models, then POST to /v1/chat/completions. The default shared projection budget for this model is 12 GiB. A small explicit cache may overflow staging on large BF16 projections. The expert mappings use a separate Metal queue and are excluded from the generic expert-cache counter. The process footprint alone understates file-backed residency.
+Use /health and /v1/models, then POST to /v1/chat/completions. The default shared projection budget for this model is 12 GiB. A small explicit cache may overflow staging on large BF16 projections. The mapped experts are excluded from the generic expert-cache counter. Resident inference chains routing, rotations, shared and routed experts and reduction on the decoder's command encoder. The process footprint alone understates file-backed residency.
 
 ## Verify
 
@@ -34,4 +34,19 @@ cargo test --locked --release --lib
 IR_GYRO_DIR="$MODEL" cargo test --locked --release --lib gyro::tests::metal_matches_scalar -- --ignored
 ```
 
-The second test checks two routes on layer 47 including experts 0 and 511 against scalar decoding, sampling four output dimensions per row. It also checks invalid expert rejection. Full-logit parity, 262K inference, concurrent scheduling, disk snapshots, multimodal input and draft verification are unverified. The current path performs one synchronous routed submission per layer, host input rotation and reduction, and direct PLE reads. Do not infer production performance from short completions.
+The second test checks two routes on layer 47 including experts 0 and 511 against scalar decoding, sampling four output dimensions per row. It also checks invalid expert rejection. The K8V4 test checks the two-head stride and signed values through three positions.
+
+## M5 Max experimental fast path
+
+Set MODEL to the imported checkpoint and DRAFT to the local compatible DFlash2 checkpoint with layer taps 5, 15, 25, 35 and 45. Keep the private bridge secret exported.
+
+```sh
+IR_GYRO_SLAB=1 target/release/inferrax serve --model "$MODEL" --offline --cc 1 \
+  --draft "$DRAFT" --draft-format int8 --lookahead 5 --quant int8-row \
+  --max-model-len 4096 --kv-cache int8 --thinking off \
+  --host 127.0.0.1 --port 18095 --no-disk-cache --prefix-cache-entries 0
+```
+
+- IR_GYRO_SLAB enables grouped prefill with 16-row expert matrix tiles. IR_GYRO_LEGACY selects the initial synchronous route for debugging. IR_GYRO_FAST selects experimental paired unpacking. Unset these variables to disable them.
+- IR_GYRO_K8V4=1 with --kv-cache int8 selects signed packed V4 and K8 for Gyro attention with head dimension 256. Each head has separate half scales for K and V. Keep caches isolated across formats. This experimental mode is internal and the CLI still reports int8.
+- The 262144 limit was tested with 16166 actual input tokens in K8V4 mode. Full-length quality, logit parity, prefix and disk cache reuse, concurrency, tools and vision remain unverified. Keep this build isolated from production.
