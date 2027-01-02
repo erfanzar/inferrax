@@ -2368,9 +2368,13 @@ impl Checkpoint {
             }
             return Ok(None);
         }
+        // Keep router weights at source precision but permit batched projections.
+        let gyro_router = self.gyro.as_ref().is_some_and(|g| g.resident)
+            && base.ends_with(".mlp.gate") && matrix.rows == 512 && matrix.width == 2560
+            && std::env::var_os("IR_GYRO_ROUTER").is_some();
         // 3) Fast native dense FP16/BF16 path -> `QuantFormat::{Fp16,Bf16}`.
         if matrix.affine.is_none()
-            && !is_tiny_router_or_gate
+            && (!is_tiny_router_or_gate || gyro_router)
             && !is_qwen4_resident_shared
             && !base.contains(".switch_mlp.")
             && matrix.rows >= 64
