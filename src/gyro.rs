@@ -9,6 +9,14 @@ use std::{
 };
 unsafe extern "C" {
     fn gyro_create(src: *const u8, len: usize, lut: *const u8, signs: *const u8) -> *mut c_void;
+    fn gyro_bind(
+        obj: *mut c_void,
+        i: usize,
+        ptr: *const u8,
+        len: usize,
+        offset: *const u32,
+        weights: *const *const u8,
+    ) -> i32;
     fn gyro_drop(obj: *mut c_void);
     fn gyro_eval(
         obj: *mut c_void,
@@ -23,6 +31,8 @@ unsafe extern "C" {
     ) -> i32;
 }
 pub(crate) struct Gyro {
+    bound: std::cell::Cell<u64>,
+    pub(crate) resident: bool,
     obj: *mut c_void,
     weights: Mmap,
     layers: Vec<(usize, usize, [u32; 3])>,
@@ -122,12 +132,51 @@ impl Gyro {
         }
         Ok(Some(Self {
             obj,
+            bound: std::cell::Cell::new(0),
+            resident: std::env::var_os("IR_GYRO_LEGACY").is_none(),
             weights,
             layers,
             signs,
             ple,
             offset,
         }))
+    }
+    pub(crate) fn bind(
+        &self,
+        c: &crate::checkpoint::Checkpoint,
+        i: usize,
+        names: &[String; 3],
+    ) -> Result<*mut c_void, String> {
+        let &(start, len, offset) = self.layers.get(i).ok_or("invalid Gyro layer")?;
+        if self.bound.get() & (1u64 << i) == 0 {
+            let mut ptrs = [std::ptr::null(); 3];
+            for (j, name) in names.iter().enumerate() {
+                let m = c.inspect_matrix(name)?;
+                if (m.rows, m.width) != if j == 2 { (2560, 640) } else { (640, 2560) }
+                    || m.dtype != safetensors::Dtype::BF16
+                    || m.data.len() != 2560 * 640 * 2
+                {
+                    return Err(format!("invalid shared expert {name}"));
+                }
+                ptrs[j] = m.data.as_ptr();
+            }
+            // Shared weights are copied once, the mapped expert planes live through Drop.
+            if unsafe {
+                gyro_bind(
+                    self.obj,
+                    i,
+                    self.weights[start..].as_ptr(),
+                    len,
+                    offset.as_ptr(),
+                    ptrs.as_ptr(),
+                )
+            } == 0
+            {
+                return Err("Gyro resident allocation failed".into());
+            }
+            self.bound.set(self.bound.get() | (1u64 << i));
+        }
+        Ok(self.obj)
     }
     pub(crate) fn row(&self, row: usize, dst: &mut Vec<f32>) -> Result<usize, String> {
         if row >= 320001536 {

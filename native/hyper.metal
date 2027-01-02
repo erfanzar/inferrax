@@ -151,7 +151,7 @@ kernel void hc_norm(constant HcShape &s [[buffer(0)]],
                     device const uint *stop [[buffer(7)]],
                     uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
                     uint tid [[thread_index_in_threadgroup]], uint size [[threads_per_threadgroup]]) {
-    threadgroup float tile[2048], partials[16], inv;
+    threadgroup float tile[2560], partials[16], inv;
     uint row = group / 4;
     uint start = group * s.width;
     bool inject = s.inject && !*stop;

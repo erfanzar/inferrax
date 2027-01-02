@@ -2322,6 +2322,14 @@ impl Checkpoint {
             || base.contains("hyper_connection")
             || base.contains("mix_weight")
             || base.contains(".block_inject_weight");
+        // Gyro-M uses 320-column HC up projections. Keep the small injector
+        // and router in BF16, but use the tiled projection for the large mixers.
+        let gyro_mix = self.gyro.as_ref().is_some_and(|g| g.resident)
+            && (base.ends_with(".input_mix_weight_up") || base.ends_with(".input_mix_weight_down"));
+        let is_tiny_router_or_gate = is_tiny_router_or_gate && !gyro_mix;
+        let eff_fmt = if gyro_mix && !matches!(eff_fmt, Some(QuantFormat::Int8Row)) {
+            None
+        } else { eff_fmt };
         let is_qwen4_resident_shared = base.contains(".shared_expert.");
         let is_lm_head = base.ends_with(".lm_head")
             || base == "lm_head"

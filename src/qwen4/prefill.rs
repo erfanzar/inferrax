@@ -103,6 +103,7 @@ impl Qwen4 {
         _emit: bool,
         mm: Option<&PromptMultimodal>,
     ) -> Result<Option<PrefillOut>, String> {
+        if c.gyro.is_some() { return Ok(None); }
         let prof = std::env::var_os("EMLX_PREFILL_PROF").is_some();
         let skip = |why: &str| {
             if prof {

@@ -21,6 +21,8 @@ typedef struct {
     uint32_t *ids;
     float *scores;
     bool selected, completed;
+    void *gyro;
+    size_t gyro_layer;
 } CachedExperts;
 
 typedef struct {
@@ -30,7 +32,10 @@ typedef struct {
 static bool plan_cached(const CachedExperts *cache, size_t count, size_t cursor, size_t limit,
                         size_t *top, ExpertPlan *p) {
     ResidentMoE s = cache->shape;
-    if (!s.width || s.width % 256 || s.hidden % 256 ||
+    if (cache->gyro) {
+        if (cache->gyro_layer>=48 || s.width!=2560 || s.hidden!=640 || s.experts!=512 ||
+            s.k!=10 || !s.normalize || !count || count>16) return false;
+    } else if (!s.width || s.width % 256 || s.hidden % 256 ||
         s.experts > 256 || !s.k || s.k > s.experts || s.k > 8) return false;
     // The Flex kernels address each routed Q8 plane as [u8 | BF16 scales |
     // BF16 biases] at group size 64. Never combine that stride with g32 or Q5.
@@ -50,7 +55,7 @@ static bool plan_cached(const CachedExperts *cache, size_t count, size_t cursor,
     }
     bool has_tbl = s.hidden && cache->table_buf != NULL;
     size_t match_elems = MAX(slots, (size_t)1024u);
-    return (has_tbl || region(&cursor, s.experts + 1, 3 * sizeof(uint64_t), limit, &p->table)) &&
+    return (has_tbl || region(&cursor, cache->gyro ? count * 2560 : s.experts + 1, cache->gyro ? 4 : 3 * sizeof(uint64_t), limit, &p->table)) &&
         region(&cursor, slots, sizeof(uint32_t), limit, &p->ids) &&
         region(&cursor, slots, sizeof(float), limit, &p->scores) &&
         region(&cursor, slots, 3 * sizeof(uint64_t), limit, &p->selected) &&
@@ -96,6 +101,7 @@ static bool build_shared_gate4(EmlxLinear *linear, const Projection *job, const 
     return true;
 }
 
+#include "gyro_route.inc"
 static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
                           id<MTLComputeCommandEncoder> *encoder_ref, ProfCtx *prof,
                           CachedExperts *cache, const RoutePlan *route,
@@ -110,6 +116,11 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
     id<MTLBuffer> staging = linear->staging;
     ResidentMoE s = cache->shape;
     uint8_t *storage = staging.contents;
+    if (cache->gyro) {
+        encode_gyro(linear, encoder, cache, route, p, count, prof, command, encoder_ref);
+        if (prof && prof->detailed) prof_stage(prof, command, encoder_ref, ProfMoeCombine);
+        encoder = *encoder_ref;
+    } else {
     size_t table_bytes = (size_t)(s.experts + 1) * 3 * sizeof(uint64_t);
     id<MTLBuffer> tableBuf = staging;
     size_t tableOff = p->table;
@@ -501,6 +512,7 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
                 else staging_barrier(linear, encoder);
             }
         }
+    }
     }
     if (!defer_combine) {
         id<MTLComputePipelineState> comb = linear->pipelines[ResidentCombine];

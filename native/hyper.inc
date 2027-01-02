@@ -126,7 +126,7 @@ static bool encode_final_tail(EmlxLinear *linear, id<MTLCommandBuffer> command,
             [encoder setBuffer:staging offset:0 atIndex:9];
         }
         size_t threads = fast_norm ? 512 : SimdWidth;
-        if (!fast_norm && width <= 2048) {
+        if (!fast_norm && (width <= 2048 || width == 2560)) {
             size_t tlim = MIN(512, linear->pipelines[HcNorm].maxTotalThreadsPerThreadgroup);
             while (2 * threads <= MIN(tlim, width)) threads *= 2;
         }
@@ -497,7 +497,7 @@ static bool encode_mixer(EmlxLinear *linear, id<MTLCommandBuffer> command,
             [encoder setBuffer:write_h ? linear->nax_scratch : staging offset:write_h ? x_sum_off : 0 atIndex:9];
         }
         size_t threads = fast_norm ? 512 : SimdWidth;
-        if (!fast_norm && width <= 2048) {
+        if (!fast_norm && (width <= 2048 || width == 2560)) {
             size_t limit = MIN(512, linear->pipelines[HcNorm].maxTotalThreadsPerThreadgroup);
             while (2 * threads <= MIN(limit, width)) threads *= 2;
         }

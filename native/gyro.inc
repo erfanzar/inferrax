@@ -2,8 +2,9 @@
 @public
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> gu,rotate,down;
-    id<MTLBuffer> lut, signs, layers[48];
+    id<MTLComputePipelineState> gu,rotate,down,sel,inp,rgu,rdn,rrot,pair,pgu,pdn;
+    id<MTLBuffer> lut, signs, layers[48], shared[48];
+    uint32_t offsets[48][3];
 }
 @end
 @implementation IRGyro
@@ -20,9 +21,20 @@ void *gyro_create(const char *src,size_t len,const void *lut,const void *signs) 
         o->gu=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_gu"] error:&err];
         o->rotate=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_rotate"] error:&err];
         o->down=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_down"] error:&err];
+        o->sel=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_select"] error:&err];
+        o->inp=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_input"] error:&err];
+        o->rgu=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_res_gu"] error:&err];
+        o->rdn=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_res_down"] error:&err];
+        o->rrot=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_res_rotate"] error:&err];
+        if(getenv("IR_GYRO_FAST")){
+            o->pair=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_pairs"] error:&err];
+            o->pgu=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_pair_gu"] error:&err];
+            o->pdn=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_pair_down"] error:&err];
+            if(!o->pair||!o->pgu||!o->pdn)return NULL;
+        }
         o->lut=[o->device newBufferWithBytes:lut length:8192 options:0];
-        o->signs=[o->device newBufferWithBytes:signs length:2560 options:0];
-        if(!o->queue||!o->gu||!o->rotate||!o->down||!o->lut||!o->signs){ NSLog(@"Gyro: %@",err);return NULL; }
+        o->signs=[o->device newBufferWithBytes:signs length:12800 options:0];
+        if(!o->sel||!o->inp||!o->rgu||!o->rdn||!o->rrot||!o->queue||!o->gu||!o->rotate||!o->down||!o->lut||!o->signs){ NSLog(@"Gyro: %@",err);return NULL; }
         return (__bridge_retained void*)o;
     }
 }
@@ -63,5 +75,20 @@ int gyro_eval(void *obj,NSUInteger layer,void *ptr,size_t len,const uint32_t *of
         if(cmd.status!=MTLCommandBufferStatusCompleted){ NSLog(@"Gyro: %@",cmd.error);return 0; }
         memcpy(out,result.contents,n*2560*40);
         return 1;
+    }
+}
+int gyro_bind(void *obj,size_t i,void *ptr,size_t len,const uint32_t *offset,const void *const *weights){
+    @autoreleasepool {
+        IRGyro *o=(__bridge IRGyro*)obj;
+        if(i>=48)return 0;
+        if(!o->layers[i])o->layers[i]=[o->device newBufferWithBytesNoCopy:ptr length:len options:MTLResourceStorageModeShared deallocator:nil];
+        if(!o->shared[i]){
+            const size_t bytes=2560*640*2;
+            o->shared[i]=[o->device newBufferWithLength:3*bytes options:MTLResourceStorageModeShared];
+            if(!o->shared[i])return 0;
+            for(int j=0;j<3;j++)memcpy((uint8_t*)o->shared[i].contents+j*bytes,weights[j],bytes);
+            memcpy(o->offsets[i],offset,12);
+        }
+        return o->layers[i]!=nil;
     }
 }

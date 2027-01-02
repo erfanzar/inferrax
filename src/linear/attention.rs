@@ -199,6 +199,7 @@ pub(crate) struct RoutedInput {
 }
 
 pub(crate) struct ResidentExperts<'a> {
+    pub gyro: Option<(*mut c_void, usize)>,
     pub addrs: Cow<'a, [[u64; 3]]>, // gate/up/down GPU addresses; shared expert last
     pub table_buf: Option<Rc<super::Packed>>,
     pub slot_map: Option<(u64, [u64; 3], Rc<[[u32; 3]; 256]>)>,
@@ -228,6 +229,8 @@ struct CachedExperts {
     scores: *mut f32,
     selected: bool,
     completed: bool,
+    gyro: *mut c_void,
+    gyro_layer: usize,
 }
 
 #[repr(C)]
@@ -748,7 +751,7 @@ pub(crate) fn resident_moe_recover(
         ids: ptr::null_mut(),
         scores: ptr::null_mut(),
         selected: false,
-        completed: false,
+        completed: false, gyro: ptr::null_mut(), gyro_layer: 0,
     };
     let mut xs = [ptr::null(); 16];
     let mut logits = [ptr::null(); 16];
@@ -1342,7 +1345,7 @@ impl State {
         if scratch.logits.len() < n_rows * experts { scratch.logits.resize(n_rows * experts, 0.); }
         if scratch.shared.len() < n_rows { scratch.shared.resize(n_rows, 0.); }
         if scratch.outputs.len() < n_rows * width { scratch.outputs.resize(n_rows * width, 0.); }
-        let slot_stride = n_rows * 9;
+        let slot_stride = n_rows * if experts == 512 { 11 } else { 9 };
         let total_slots = layers.len() * slot_stride;
         if scratch.ids.len() < total_slots { scratch.ids.resize(total_slots, 0); }
         if scratch.scores.len() < total_slots { scratch.scores.resize(total_slots, 0.); }
@@ -1465,7 +1468,7 @@ impl State {
             let mut hidden = 0;
             let mut moe_flags = 0u32;
             if let Some((_, table)) = &layer.cache {
-                if (table.table_buf.is_none() && table.addrs.len() != experts + 1)
+                if (table.gyro.is_none() && table.table_buf.is_none() && table.addrs.len() != experts + 1)
                     || table.hidden == 0 || table.hidden > 4_194_304
                     || selector != Some((table.k, table.normalize)) {
                     return Err("invalid resident expert table".into());
@@ -1474,10 +1477,16 @@ impl State {
                 moe_flags = table.flags;
             }
             let cache = if let Some((k, normalize)) = selector {
-                if experts > 256 || !(1..=8).contains(&k) || k > experts || width > 4_194_304 {
+                let gyro = layer.cache.as_ref().and_then(|(_, t)| t.gyro);
+                if gyro.is_some() {
+                    if (width, hidden, experts, k, normalize) != (2560, 640, 512, 10, true) {
+                        return Err("invalid Gyro selection".into());
+                    }
+                } else if experts > 256 || !(1..=8).contains(&k) || k > experts || width > 4_194_304 {
                     return Err("invalid resident expert selection".into());
                 }
-                Some(CachedExperts {
+                let (gyro, gyro_layer) = gyro.unwrap_or((ptr::null_mut(), 0));
+                Some(CachedExperts { gyro, gyro_layer,
                     shape: [width as u32, hidden as u32, experts as u32, k as u32, u32::from(normalize), moe_flags],
                     addrs: ptr::null(), table_buf: ptr::null_mut(), resources: ptr::null(), resource_count: 0,
                     ids: ptr::null_mut(), scores: ptr::null_mut(), selected: false, completed: false,
@@ -1807,6 +1816,7 @@ impl State {
                     state.poisoned = group[0].failure.is_some();
                 }
                 let Some(native) = slot.cache.as_ref().filter(|c| c.selected) else { continue };
+                if !native.gyro.is_null() && native.completed { continue; }
                 let stride = native.shape[3] as usize + 1;
                 let ids_slice = &scratch_ids[li * slot_stride..li * slot_stride + n_rows * stride];
                 let scores_slice = &scratch_scores[li * slot_stride..li * slot_stride + n_rows * stride];
