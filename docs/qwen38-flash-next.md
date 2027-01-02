@@ -83,3 +83,25 @@ router at checkpoint precision and packs it for the batched dense path.
 The latter can change rounding at routing boundaries. Leave the flags
 unset for the original dispatch policy. They are experimental and the
 stage profiler should be off for latency measurements.
+
+## Small-window decode on Gyro-M
+
+Set `IR_GYRO_DUAL=both` before starting InferraX to enable the paired
+output kernels for routed experts. For profiling, `gu` or `down`
+selects just one stage. Unset the variable to restore the original
+kernels. Leave `IR_GYRO_FAST` unset because its route-pairing scheduler
+takes precedence. Grouped prefill uses its own kernels.
+
+Each SIMD lane reads one trellis byte and obtains the previous byte
+from its neighbour, wrapping lane 0 to lane 31. Gate and Up use one
+input vector and independent accumulators. Down computes adjacent
+output rows together and dispatches 1280 groups instead of 2560.
+The shared expert stays BF16. This does not change the number of
+experts, the routing rule, the KV layout or draft generation.
+
+The gyro_tiles tool above also checks every output element of the
+original and paired Gate/Up and Down kernels for counts 1 through 16.
+The test uses the imported codebook and synthetic activations and
+weights. It checks equality before the final mixing step. The model
+test should separately exercise greedy generation and compare content
+hashes for a fixed draft format and lookahead.

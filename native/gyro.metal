@@ -136,6 +136,61 @@ kernel void gyro_res_down(device const uchar *plane [[buffer(0)]],device const f
  else d=tq_dot(plane+offset[2]+(ids[i]*2560+g.x)*170,mid+i*160,lut,l,5);
  if(!l)out[i*2560+g.x]=d;
 }
+// Decode two output rows per SIMD group, sharing the activation load.
+// A lane fetches one byte per block and obtains the previous byte by shuffle.
+inline float4 unpack_gyro(device const uchar *q,device const half2 *lut,uint l){
+    uint v=q[2+l];
+    uint prev=simd_shuffle(v,ushort((l+31)&31));
+
+    return float4(gyro_point(lut,((prev<<8)|v)&32767u));
+}
+template<uint B>
+inline float2 dual_dot(device const uchar *p, device const uchar *q, device const float4 *x,
+                       device const half2 *lut,uint l){
+ float2 acc=0;
+
+ for(uint j=0;j<B;j++,p+=34,q+=34){
+    float4 v=x[j*32+l];
+    float4 a=unpack_gyro(p,lut,l),b=unpack_gyro(q,lut,l);
+    acc+=float2(float(*(device const half*)p)*dot(a,v),float(*(device const half*)q)*dot(b,v));
+ }
+ return simd_sum(acc);
+}
+kernel void gyro_dual_gu(device const uchar *plane [[buffer(0)]],device const float4 *rot [[buffer(1)]],
+ device const uint *ids [[buffer(2)]],device const half2 *lut [[buffer(3)]],
+ device float *mid [[buffer(4)]],constant uint *offset [[buffer(5)]],
+ device const float4 *x [[buffer(6)]],device const ushort4 *shared [[buffer(7)]],
+ uint3 g [[threadgroup_position_in_grid]],uint l [[thread_index_in_simdgroup]]) {
+ uint i=g.z*11+g.y;
+ float a,b;
+ if(!g.y){
+    a=shared_dot(shared+g.x*640,x+g.z*640,l,640);
+    b=shared_dot(shared+(640+g.x)*640,x+g.z*640,l,640);
+ }else{
+    uint j=(ids[i]*640+g.x)*680;
+    float2 v=dual_dot<20>(plane+offset[0]+j,plane+offset[1]+j,rot+g.z*640,lut,l);
+    a=v.x;b=v.y;
+
+ }
+ if(!l)mid[i*640+g.x]=a*b/(1+exp(-a));
+}
+kernel void gyro_dual_down(device const uchar *plane [[buffer(0)]],device const float4 *mid [[buffer(1)]],
+ device const uint *ids [[buffer(2)]],device const half2 *lut [[buffer(3)]],
+ device float *out [[buffer(4)]],constant uint *offset [[buffer(5)]],
+ device const ushort4 *shared [[buffer(7)]],
+ uint3 g [[threadgroup_position_in_grid]],uint l [[thread_index_in_simdgroup]]) {
+ uint i=g.z*11+g.y;
+ float2 v;
+ if(!g.y){
+    v.x=shared_dot(shared+2*640*640+g.x*320,mid+i*160,l,160);
+    v.y=shared_dot(shared+2*640*640+g.x*320+160,mid+i*160,l,160);
+ }else{
+    device const uchar *p=plane+offset[2]+(ids[i]*2560+g.x*2)*170;
+    v=dual_dot<5>(p,p+170,mid+i*160,lut,l);
+ }
+ if(!l)((device float2*)out)[i*1280+g.x]=v;
+
+}
 kernel void gyro_res_rotate(device float *x [[buffer(0)]],device const float *signs [[buffer(1)]],
  uint i [[thread_position_in_grid]], uint l [[thread_index_in_threadgroup]]) {
     if((i/640)%11==0)return;

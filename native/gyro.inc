@@ -3,7 +3,7 @@
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> gu,rotate,down,sel,inp,rgu,rdn,rrot,pair,pgu,pdn,reset,group,bgu,bdn;
-    BOOL mpp;
+    BOOL mpp, dualDown;
     id<MTLBuffer> scratch;
     id<MTLBuffer> lut, signs, layers[48], shared[48];
     uint32_t offsets[48][3];
@@ -43,6 +43,14 @@ void *gyro_create(const char *src,size_t len,const void *lut,const void *signs) 
         o->inp=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_input"] error:&err];
         o->rgu=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_res_gu"] error:&err];
         o->rdn=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_res_down"] error:&err];
+        const char *dual=getenv("IR_GYRO_DUAL");
+        if(dual && !getenv("IR_GYRO_FAST")){
+            BOOL dualGu=!strcmp(dual,"gu") || !strcmp(dual,"both");
+            o->dualDown=!strcmp(dual,"down") || !strcmp(dual,"both");
+            if(dualGu)o->rgu=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_dual_gu"] error:&err];
+            if(o->dualDown)o->rdn=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_dual_down"] error:&err];
+            NSLog(@"Gyro dual gu=%d down=%d",dualGu,o->dualDown);
+        }
         o->rrot=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_res_rotate"] error:&err];
         if(getenv("IR_GYRO_FAST")){
             o->pair=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_pairs"] error:&err];

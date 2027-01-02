@@ -88,6 +88,43 @@ int main(int argc, char **argv) {
             if (!isfinite(rel) || rel>1e-4) return 6;
         }
     }
+    // Reuse the synthetic planes to compare every element from the small
+    // verification kernels. Use different sentinels to detect missing writes.
+    for (int i=0; i<16*11; ++i) ids[i] = i%11 ? (i*7)%groups : 512;
+    NSError *err = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&err];
+    if (!lib) { NSLog(@"%@",err); return 7; }
+    for (NSString *stage in @[@"gu", @"down"]) {
+        BOOL down = [stage isEqualToString:@"down"];
+        int width = down ? 2560 : 640;
+        id<MTLComputePipelineState> pipes[2];
+        for (int dual=0; dual<2; dual++) {
+            NSString *name = [NSString stringWithFormat:@"gyro_%@_%@",dual?@"dual":@"res",stage];
+            pipes[dual] = [device newComputePipelineStateWithFunction:
+                [lib newFunctionWithName:name] error:&err];
+            if (!pipes[dual]) { NSLog(@"%@",err); return 8; }
+        }
+        for (int n=1; n<=16; ++n) {
+            size_t len = n*11*width*sizeof(float);
+            for (int dual=0; dual<2; ++dual) {
+                memset(buf[4].contents, dual ? 0xFF : 0, len);
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:pipes[dual]];
+                for (int i=0; i<8; i++) [enc setBuffer:buf[i] offset:0 atIndex:i];
+                [enc dispatchThreadgroups:MTLSizeMake(dual && down ? width/2 : width,11,n)
+                    threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@",cb.error); return 9; }
+                if (!dual) memcpy(ref,buf[4].contents,len);
+                else if (memcmp(ref,buf[4].contents,len)) {
+                    NSLog(@"%@ output differs at count=%d",stage,n);
+                    return 10;
+                }
+            }
+        }
+        printf("%s dual matches original bitwise for 1..16 tokens\n",stage.UTF8String);
+    }
     free(ref);
     return 0;
   }

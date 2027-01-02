@@ -75,6 +75,6 @@ static void encode_gyro(EmlxLinear *linear, id<MTLComputeCommandEncoder> e,
     [e setBuffer:o->layers[j] offset:0 atIndex:0];
     [e setBuffer:s offset:p->hidden atIndex:1];
     [e setBuffer:s offset:p->output atIndex:4];
-    [e dispatchThreadgroups:MTLSizeMake(batch?80:2560,batch?tiles:11,batch?1:n) threadsPerThreadgroup:MTLSizeMake(batch&&!o->mpp?128:32,1,1)];
+    [e dispatchThreadgroups:MTLSizeMake(batch?80:(o->dualDown?1280:2560),batch?tiles:11,batch?1:n) threadsPerThreadgroup:MTLSizeMake(batch&&!o->mpp?128:32,1,1)];
     staging_barrier(linear,e);
 }
