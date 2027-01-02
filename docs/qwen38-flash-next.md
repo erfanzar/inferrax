@@ -16,10 +16,9 @@ Dense projection weights are expanded to BF16, with parameter layout conversion 
 
 ## Run a local test
 
-Free memory by stopping other large models first. This fork requires an X-Bridge-Secret header when IR_WEB_SECRET is set. Set it to a nonempty private value shared with the client.
+Free memory by stopping other large models first. Bind only to loopback for local testing.
 
 ```sh
-export IR_WEB_SECRET="${IR_WEB_SECRET:?set a private bridge secret}"
 target/release/inferrax serve --model "$MODEL" --offline --cc 1 \
   --max-model-len 4096 --kv-cache int8 --thinking off --no-draft \
   --host 127.0.0.1 --port 18095 --no-disk-cache --prefix-cache-entries 0
@@ -38,7 +37,7 @@ The second test checks two routes on layer 47 including experts 0 and 511 agains
 
 ## M5 Max experimental fast path
 
-Set MODEL to the imported checkpoint and DRAFT to the local compatible DFlash2 checkpoint with layer taps 5, 15, 25, 35 and 45. Keep the private bridge secret exported.
+Set MODEL to the imported checkpoint and DRAFT to the local compatible DFlash2 checkpoint with layer taps 5, 15, 25, 35 and 45.
 
 ```sh
 IR_GYRO_SLAB=1 target/release/inferrax serve --model "$MODEL" --offline --cc 1 \
@@ -163,3 +162,22 @@ a known union of 519 blocks. Each of seven tree nodes selects 512 blocks
 and its own ancestors. It covers both 16 and 32 splits, non-aligned
 prefix tails and a partially occupied token pair. It does not validate
 the upstream block selection kernel or whole-model accuracy.
+
+## Sharing decoded expert weights across verification rows
+
+Set `IR_GYRO_SLAB=1 IR_GYRO_DUAL=both IR_GYRO_GROUP=both` and leave
+`IR_GYRO_FAST` unset. For 3–8 rows, the first occurrence of each routed
+expert decodes its weights for all matching rows. Each row retains its
+own accumulation and original routing order. The shared expert runs
+separately. Use `gu` or `down` to isolate one stage. Unset
+`IR_GYRO_GROUP` to return to the dual-output path. The grouping pass
+reuses the existing route scratch buffer.
+
+On an M5 Max with 64 GiB, test synthetic weights and the imported codebook
+with the following commands. The test covers repeated routes and compares
+both stages with the original kernels byte for byte.
+
+```sh
+clang -O2 -fobjc-arc -framework Foundation -framework Metal tools/gyro_tiles.m -o target/gyro_tiles
+target/gyro_tiles "$MODEL/codebook.bin"
+```
