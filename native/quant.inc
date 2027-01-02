@@ -319,11 +319,16 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
     bool simt_wide_k_win = !is_fp8 && cols >= 8192u && rows <= 2048u && inputs <= 6u;
     bool want_nax = (force_mode == 2) ||
                     (force_mode == 0 && !out_f16 && !simt_wide_k_win && rows >= nax_min_rows && inputs >= nax_min_m);
+    // Gyro HC up: K=320 has a 64-element tail. The W8A16 dynamic-K
+    // tensor op handles it without padding. Keep W8A8 on aligned shapes.
+    bool hc320 = fmt == QuantFmtInt8Row && cols == 320u && rows == 10240u &&
+                 inputs >= 64u && x_f16 && linear->has_metal41 && linear->has_native_nax &&
+                 getenv("IR_GYRO_HC320");
     if (want_nax && !out_f16 && stop_addr == 0u && clamp_scale == 0.0f &&
-        quant_nax_supported_shape(linear, fmt, rows, cols)) {
+        (hc320 || quant_nax_supported_shape(linear, fmt, rows, cols))) {
         uint32_t aq = linear->act_quant;
         // 1a) 120-TOPS INT8xINT8->INT32 (Int8Row) & 90-TOPS INT8xINT4->INT32 (Int4Row) W*A8 NAX
-        bool want_int8_act = ((fmt == QuantFmtInt8Row || fmt == QuantFmtInt4Row) &&
+        bool want_int8_act = !hc320 && ((fmt == QuantFmtInt8Row || fmt == QuantFmtInt4Row) &&
                               work_buf &&
                               ((aq == ActQuantAuto && inputs >= 64u) ||
                                (aq == ActQuantInt8 && inputs >= 16u)));

@@ -272,9 +272,9 @@ impl Layer {
     {
         let Attention::Resident(block) = &mut self.attention else { return Ok(None) };
         block.state.ensure_weights_buf(c, &block.tpl.weights_key)?;
-        let cache = cache.and_then(|cache| {
+        let cache = self.mlp.gyro_experts(c)?.or_else(|| cache.and_then(|cache| {
             self.mlp.resident_experts(c, cache, cached.width, cached.experts)
-        });
+        }));
         Ok(Some(crate::linear::attention::Route {
             states: crate::linear::attention::SmallStates::single(&mut block.state),
             binding: crate::linear::attention::RouteBinding::Cached(cached),
@@ -298,13 +298,13 @@ impl Layer {
                 None => c.projection_matrix(name, None)?,
             });
         }
-        let selector = self.mlp.selector(mixers[6].width, mixers[6].rows);
+        let selector = if c.gyro.as_ref().is_some_and(|g| g.resident) { Some((10, true)) } else { self.mlp.selector(mixers[6].width, mixers[6].rows) };
         let cached = crate::linear::attention::build_cached_bindings(
             &block.state, &attention[..attention_len], &mixers, &norms, norm_bufs, selector,
         )?.map(std::rc::Rc::new);
-        let cache = cache.and_then(|cache| {
+        let cache = self.mlp.gyro_experts(c)?.or_else(|| cache.and_then(|cache| {
             self.mlp.resident_experts(c, cache, mixers[6].width, mixers[6].rows)
-        });
+        }));
         let binding = match &cached {
             Some(b) => crate::linear::attention::RouteBinding::Cached(b.clone()),
             None => crate::linear::attention::RouteBinding::Dynamic {
@@ -667,7 +667,7 @@ impl FullConfig {
             let kind = value.as_str().ok_or("invalid RoPE type")?;
             if kind != "default" && kind != "mrope" { return Err(format!("unsupported RoPE type: {kind}")); }
         }
-        let qsa = if cfg["model_type"] == "qwen4_moe_text"
+        let qsa = if matches!(cfg["model_type"].as_str(), Some("qwen4_moe_text" | "qwen38_flash_next_text"))
             && !cfg["indexer_budget"].is_null()
             && !cfg["indexer_compress_ratio"].is_null()
         {

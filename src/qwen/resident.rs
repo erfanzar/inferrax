@@ -29,7 +29,7 @@ impl Block {
 
     pub(super) fn new(c: &Checkpoint, layer: &str, attention: &Attention) -> Result<Option<Self>, String> {
         let cfg = c.text();
-        if cfg["model_type"] != "qwen4_moe_text" || !cfg["indexer_budget"].as_u64().is_some_and(|n| n <= 2048) {
+        if !matches!(cfg["model_type"].as_str(), Some("qwen4_moe_text" | "qwen38_flash_next_text")) || !cfg["indexer_budget"].as_u64().is_some_and(|n| n <= 2048) {
             return Ok(None);
         }
         let mut weights = Vec::new();
@@ -96,6 +96,8 @@ impl Block {
                     gate: match c.kv_cache() {
                         crate::checkpoint::KvCacheMode::Fp32 => 1,
                         crate::checkpoint::KvCacheMode::Fp16 => 2,
+                        crate::checkpoint::KvCacheMode::Int8 if c.gyro.is_some() && config.d == 256
+                            && std::env::var_os("IR_GYRO_K8V4").is_some() => 4,
                         crate::checkpoint::KvCacheMode::Int8 => 3,
                     },
                     rotary: config.rotary as u32, pos: 0,

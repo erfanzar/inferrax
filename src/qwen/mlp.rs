@@ -289,6 +289,20 @@ impl Mlp {
         Some((switch_names, shared_names, hidden, routing.experts, routing.top_k, routing.normalize, flags))
     }
 
+    pub(crate) fn gyro_experts<'a>(&'a self, c: &'a Checkpoint)
+        -> Result<Option<(&'a [String; 3], crate::linear::attention::ResidentExperts<'a>)>, String> {
+        let Some(g) = c.gyro.as_ref().filter(|g| g.resident) else { return Ok(None) };
+        let r = self.inner.routed.as_ref().ok_or("missing Gyro router")?;
+        let i = self.inner.base.split(".layers.").nth(1).and_then(|s| s.split('.').next())
+            .and_then(|s| s.parse().ok()).ok_or("invalid Gyro layer")?;
+        let obj = g.bind(c, i, &r.shared_names)?;
+        Ok(Some((&r.switch_names, crate::linear::attention::ResidentExperts {
+            gyro: Some((obj, i)), addrs: std::borrow::Cow::Borrowed(&[]), table_buf: None,
+            slot_map: None, resources: std::borrow::Cow::Borrowed(&[]), hidden: 640,
+            k: r.routing.top_k, normalize: r.routing.normalize, flags: 0, selected_start: 0, selected_end: 0,
+        })))
+    }
+
     pub(crate) fn selector(&self, width: usize, experts: usize) -> Option<(usize, bool)> {
         let routing = &self.inner.routed.as_ref()?.routing;
         (width % 256 == 0 && routing.experts == experts && experts <= 256 && routing.top_k <= 8)
@@ -378,7 +392,7 @@ impl Mlp {
                     let table_buf = ac.table_buf.clone();
                     let slot_map = ac.slots.clone().map(|s| (cid, generation, s));
                     let addrs = if table_buf.is_some() { Vec::new() } else { ac.addrs.clone() };
-                    return Some((switch_names, crate::linear::attention::ResidentExperts {
+                    return Some((switch_names, crate::linear::attention::ResidentExperts { gyro: None,
                         addrs: std::borrow::Cow::Owned(addrs),
                         table_buf,
                         slot_map,
@@ -440,7 +454,7 @@ impl Mlp {
             } else {
                 ac.addrs.clone()
             };
-            return Some((switch_names, crate::linear::attention::ResidentExperts {
+            return Some((switch_names, crate::linear::attention::ResidentExperts { gyro: None,
                 addrs: std::borrow::Cow::Owned(addrs),
                 table_buf,
                 slot_map,
@@ -472,7 +486,7 @@ impl Mlp {
         }
         addrs[experts] = meta.addrs;
         resources.extend_from_slice(&meta.handles);
-        Some((switch_names, crate::linear::attention::ResidentExperts {
+        Some((switch_names, crate::linear::attention::ResidentExperts { gyro: None,
             addrs: std::borrow::Cow::Owned(addrs),
             table_buf: None,
             slot_map: None,
@@ -571,6 +585,16 @@ impl Mlp {
         -> Result<Vec<Vec<f32>>, String>
     {
         let base = &self.inner.base;
+        if let Some(g) = &c.gyro {
+            let layer = base.split(".layers.").nth(1).and_then(|s| s.split('.').next())
+                .and_then(|s| s.parse().ok()).ok_or("invalid Gyro layer name")?;
+            let mut output = swiglu(c, &[block(&format!("{base}.shared_expert"), None, inputs.to_vec())])?;
+            for (row, scale) in output.iter_mut().zip(scales) {
+                for v in row { *v *= scale; }
+            }
+            g.apply(layer, inputs, &tops, &mut output)?;
+            return Ok(output);
+        }
         let Routed { stacked, .. } = self.inner.routed.as_ref().ok_or("expected routed MLP")?;
         let mut output = Vec::with_capacity(inputs.len());
         let mut cursors = vec![0; inputs.len()];

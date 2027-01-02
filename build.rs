@@ -8,6 +8,9 @@ fn main() {
     );
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let mut ar = Command::new("ar");
+    println!("cargo::rerun-if-changed=native/gyro.inc");
+    println!("cargo::rerun-if-changed=native/gyro_slab.inc");
+    println!("cargo::rerun-if-changed=native/gyro_route.inc");
     println!("cargo::rerun-if-changed=native/mtl4.inc");
     println!("cargo::rerun-if-changed=native/profile.inc");
     println!("cargo::rerun-if-changed=native/attention.inc");
