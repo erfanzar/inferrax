@@ -3,6 +3,7 @@
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> gu,rotate,down,sel,inp,rgu,rdn,rrot,pair,pgu,pdn,reset,group,bgu,bdn;
+    id<MTLComputePipelineState> hits, smallGu, smallDn;
     BOOL mpp, dualDown;
     id<MTLBuffer> scratch;
     id<MTLBuffer> lut, signs, layers[48], shared[48];
@@ -50,6 +51,18 @@ void *gyro_create(const char *src,size_t len,const void *lut,const void *signs) 
             if(dualGu)o->rgu=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_dual_gu"] error:&err];
             if(o->dualDown)o->rdn=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_dual_down"] error:&err];
             NSLog(@"Gyro dual gu=%d down=%d",dualGu,o->dualDown);
+        }
+        const char *group=getenv("IR_GYRO_GROUP");
+        if(group && dual && !strcmp(dual,"both") && !getenv("IR_GYRO_FAST") &&
+           (!strcmp(group,"gu") || !strcmp(group,"down") || !strcmp(group,"both"))){
+            o->hits=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_hits"] error:&err];
+            if(strcmp(group,"down"))o->smallGu=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_small_gu"] error:&err];
+            if(strcmp(group,"gu"))o->smallDn=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_small_dn"] error:&err];
+            if(!o->hits || (strcmp(group,"down") && !o->smallGu) || (strcmp(group,"gu") && !o->smallDn)){
+                NSLog(@"Gyro group pipeline: %@",err);
+                return NULL;
+            }
+            NSLog(@"Gyro group 3..8: %s",group);
         }
         o->rrot=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_res_rotate"] error:&err];
         if(getenv("IR_GYRO_FAST")){

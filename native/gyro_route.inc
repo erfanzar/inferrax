@@ -37,9 +37,10 @@ static void encode_gyro(EmlxLinear *linear, id<MTLComputeCommandEncoder> e,
         [e dispatchThreadgroups:MTLSizeMake(513,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
         [e setBuffer:s offset:p->selected atIndex:8];
     }
-    if(pair){
+    bool small=n>=3 && n<=8 && o->hits!=nil;
+    if(pair || small){
         uint32_t slots=(uint32_t)(11*n);
-        [e setComputePipelineState:o->pair];
+        [e setComputePipelineState:small?o->hits:o->pair];
         [e setBuffer:s offset:p->ids atIndex:0];
         [e setBuffer:s offset:p->selected atIndex:1];
         [e setBytes:&slots length:4 atIndex:2];
@@ -47,7 +48,7 @@ static void encode_gyro(EmlxLinear *linear, id<MTLComputeCommandEncoder> e,
         staging_barrier(linear,e);
         [e setBuffer:s offset:p->selected atIndex:8];
     }
-    [e setComputePipelineState:batch?o->bgu:(pair?o->pgu:o->rgu)];
+    [e setComputePipelineState:batch?o->bgu:(pair?o->pgu:(small && o->smallGu?o->smallGu:o->rgu))];
     [e setBuffer:o->layers[j] offset:0 atIndex:0];
     [e setBuffer:s offset:p->table atIndex:1];
     [e setBuffer:s offset:p->ids atIndex:2];
@@ -70,8 +71,8 @@ static void encode_gyro(EmlxLinear *linear, id<MTLComputeCommandEncoder> e,
         [e setBytes:o->offsets[j] length:12 atIndex:5];
         [e setBuffer:o->shared[j] offset:0 atIndex:7];
     }
-    if(pair)[e setBuffer:s offset:p->selected atIndex:8];
-    [e setComputePipelineState:batch?o->bdn:(pair?o->pdn:o->rdn)];
+    if(pair || small)[e setBuffer:s offset:p->selected atIndex:8];
+    [e setComputePipelineState:batch?o->bdn:(pair?o->pdn:(small && o->smallDn?o->smallDn:o->rdn))];
     [e setBuffer:o->layers[j] offset:0 atIndex:0];
     [e setBuffer:s offset:p->hidden atIndex:1];
     [e setBuffer:s offset:p->output atIndex:4];

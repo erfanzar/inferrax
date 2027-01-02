@@ -436,3 +436,73 @@ kernel void NAME(device const uchar *plane [[buffer(0)]],device const float4 *x 
 }
 GYRO_SLAB_KERNEL(gyro_batch_gu,true)
 GYRO_SLAB_KERNEL(gyro_batch_dn,false)
+
+// Small verification windows only. The existing selected scratch has 24 bytes
+// per entry. Each routed expert is unique within a token, so at most 8 hits.
+struct GyroHits { uchar count, slot[8]; };
+kernel void gyro_hits(device const uint *ids [[buffer(0)]], device GyroHits *hits [[buffer(1)]],
+                      constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    uint id=ids[i], count=0;
+    if(i%11) {
+        for(uint k=0;k<i;k++) if(ids[k]==id){ hits[i].count=0; return; }
+        for(uint k=i;k<n;k++) if(ids[k]==id && count<8) hits[i].slot[count++]=uchar(k);
+    }
+    hits[i].count=uchar(count);
+}
+
+// Keep the original dual_dot accumulation order for every activation.
+template<bool GU, uint N>
+inline void hit_dot(device const uchar *p, device const uchar *q, device const float4 *x,
+                    device const half2 *lut, device float *out, device const GyroHits &hits,
+                    uint col, uint l) {
+    float2 acc[N]={};
+    uint slot[N];
+    for(uint k=0;k<N;k++) slot[k]=hits.slot[k];
+    for(uint j=0;j<(GU?20u:5u);j++,p+=34,q+=34) {
+        float4 a=unpack_gyro(p,lut,l),b=unpack_gyro(q,lut,l);
+        float sa=float(*(device const half*)p),sb=float(*(device const half*)q);
+        for(uint k=0;k<N;k++){
+            float4 v=x[(GU?(slot[k]/11)*640:slot[k]*160)+j*32+l];
+            acc[k]+=float2(sa*dot(a,v),sb*dot(b,v));
+        }
+    }
+    for(uint k=0;k<N;k++){
+        float2 v=simd_sum(acc[k]);
+        if(!l){
+            if(GU)out[slot[k]*640+col]=v.x*v.y/(1+exp(-v.x));
+            else ((device float2*)out)[slot[k]*1280+col]=v;
+        }
+    }
+}
+
+template<bool GU>
+kernel void gyro_small(device const uchar *plane [[buffer(0)]],device const float4 *x [[buffer(1)]],
+    device const uint *ids [[buffer(2)]],device const half2 *lut [[buffer(3)]],
+    device float *out [[buffer(4)]],constant uint *offset [[buffer(5)]],
+    device const float4 *raw [[buffer(6)]],device const ushort4 *shared [[buffer(7)]],
+    device const GyroHits *hits [[buffer(8)]],uint3 g [[threadgroup_position_in_grid]],
+    uint l [[thread_index_in_simdgroup]]) {
+    uint i=g.z*11+g.y;
+    if(!g.y){
+        if(GU){
+            float a=shared_dot(shared+g.x*640,raw+g.z*640,l,640);
+            float b=shared_dot(shared+(640+g.x)*640,raw+g.z*640,l,640);
+            if(!l)out[i*640+g.x]=a*b/(1+exp(-a));
+        }else{
+            device const ushort4 *s=shared+2*640*640+g.x*320;
+            float2 v=float2(shared_dot(s,x+i*160,l,160),shared_dot(s+160,x+i*160,l,160));
+            if(!l)((device float2*)out)[i*1280+g.x]=v;
+        }
+        return;
+    }
+    uint n=hits[i].count;
+    if(!n)return;
+    uint start=ids[i]*435200+g.x*(GU?680:340);
+    device const uchar *p=plane+offset[GU?0:2]+start;
+    device const uchar *q=GU?plane+offset[1]+start:p+170;
+#define HIT(N) case N: hit_dot<GU,N>(p,q,x,lut,out,hits[i],g.x,l);break
+    switch(n){HIT(1);HIT(2);HIT(3);HIT(4);HIT(5);HIT(6);HIT(7);HIT(8);}
+#undef HIT
+}
+template [[host_name("gyro_small_gu")]] kernel decltype(gyro_small<true>) gyro_small<true>;
+template [[host_name("gyro_small_dn")]] kernel decltype(gyro_small<false>) gyro_small<false>;

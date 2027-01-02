@@ -94,22 +94,39 @@ int main(int argc, char **argv) {
     NSError *err = nil;
     id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&err];
     if (!lib) { NSLog(@"%@",err); return 7; }
+    // Triangular repetition covers every hit count 1..8, with shuffled ranks.
+    for (unsigned t=0; t<8; ++t) for (unsigned j=0; j<10; ++j)
+        ids[11*t+1+(j+3*t)%10] = t<=j ? j : 10+t*(t-1)/2+j;
+    id<MTLComputePipelineState> hits = [device newComputePipelineStateWithFunction:
+        [lib newFunctionWithName:@"gyro_hits"] error:&err];
+    if (!hits) { NSLog(@"%@",err); return 8; }
     for (NSString *stage in @[@"gu", @"down"]) {
         BOOL down = [stage isEqualToString:@"down"];
         int width = down ? 2560 : 640;
-        id<MTLComputePipelineState> pipes[2];
-        for (int dual=0; dual<2; dual++) {
+        id<MTLComputePipelineState> pipes[3];
+        for (int dual=0; dual<3; dual++) {
             NSString *name = [NSString stringWithFormat:@"gyro_%@_%@",dual?@"dual":@"res",stage];
+            if (dual==2) name=down?@"gyro_small_dn":@"gyro_small_gu";
             pipes[dual] = [device newComputePipelineStateWithFunction:
                 [lib newFunctionWithName:name] error:&err];
             if (!pipes[dual]) { NSLog(@"%@",err); return 8; }
         }
         for (int n=1; n<=16; ++n) {
             size_t len = n*11*width*sizeof(float);
-            for (int dual=0; dual<2; ++dual) {
+            for (int dual=0; dual<(n<=8 ? 3 : 2); ++dual) {
                 memset(buf[4].contents, dual ? 0xFF : 0, len);
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                if (dual==2) {
+                    uint32_t count=n*11;
+                    [enc setComputePipelineState:hits];
+                    [enc setBuffer:buf[2] offset:0 atIndex:0];
+                    [enc setBuffer:buf[8] offset:0 atIndex:1];
+                    [enc setBytes:&count length:sizeof(count) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    [enc setBuffer:buf[8] offset:0 atIndex:8];
+                }
                 [enc setComputePipelineState:pipes[dual]];
                 for (int i=0; i<8; i++) [enc setBuffer:buf[i] offset:0 atIndex:i];
                 [enc dispatchThreadgroups:MTLSizeMake(dual && down ? width/2 : width,11,n)
@@ -123,7 +140,7 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        printf("%s dual matches original bitwise for 1..16 tokens\n",stage.UTF8String);
+        printf("%s dual (1..16) and grouped (1..8) match original bitwise\n",stage.UTF8String);
     }
     free(ref);
     return 0;
