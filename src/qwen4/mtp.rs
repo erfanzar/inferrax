@@ -619,8 +619,7 @@ impl Qwen4Mtp {
                     i,
                     &[],
                     final_spec,
-                    mrope,
-                    None,
+                    super::RoutedSpan::Sequence(mrope),
                 )?;
                 if advanced == 0 {
                     // Fall through to standard per-layer path from layer `i`.

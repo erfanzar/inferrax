@@ -100,7 +100,7 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
                           id<MTLComputeCommandEncoder> *encoder_ref, ProfCtx *prof,
                           CachedExperts *cache, const RoutePlan *route,
                           const SharedGate4 *shared_gate, id<MTLResource> shared_buf,
-                          bool defer_combine, bool x_h_ready, size_t count, size_t stop,
+                          bool defer_combine, bool x_h_ready, bool paired_prefill, size_t count, size_t stop,
                           size_t inject_select_off, ExpertPlan *p) {
     if (prof && prof->detailed) prof_stage(prof, command, encoder_ref, ProfMoeSelect);
     id<MTLComputeCommandEncoder> encoder = *encoder_ref;
@@ -144,6 +144,9 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
     bool fast_sel = s.experts == 256 && s.k <= 8 && count >= 1;
     bool fused_sel_match = fast_sel && s.hidden && count >= 2 && count <= 16 &&
         linear->pipelines[ResidentSelectMatch256].maxTotalThreadsPerThreadgroup >= count * SimdWidth;
+    bool packed_q8 = paired_prefill && fused_sel_match && count == 16 && s.k == 8u &&
+        s.width == 2048u && s.hidden == 512u && s.flags == (ResidentRoutedQ8 | ResidentSharedQ8) &&
+        linear->resident_gate_up_q8_packed && linear->resident_down_q8_packed;
     bool is_serial = (encoder.dispatchType == MTLDispatchTypeSerial);
     bool use_compact_ind = fused_sel_match && s.flags == 0u && s.hidden == 512u &&
         s.width >= 1024u && (s.width % 512u) == 0u &&
@@ -159,13 +162,17 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
     {
         SharedGate4 sg_cfg = (shared_gate && shared_gate->enabled) ? *shared_gate : (SharedGate4){0};
         sg_cfg.pad = (overlap_shared ? 1u : 0u) | (use_compact_ind ? 4u : 0u)
-                   | (use_nax_gu ? 8u : 0u) | (nax_mid ? 16u : 0u) | (use_nax_dn ? 32u : 0u);
+                   | (use_nax_gu ? 8u : 0u) | (nax_mid ? 16u : 0u) | (use_nax_dn ? 32u : 0u)
+                   | (packed_q8 ? 64u : 0u);
         if (fused_sel_match) {
             id<MTLComputePipelineState> sel = linear->pipelines[ResidentSelectMatch256];
             [encoder setComputePipelineState:sel];
             [encoder setBytes:&sg_cfg length:sizeof(sg_cfg) atIndex:10];
             [encoder setBuffer:staging offset:route->jobs[6].input atIndex:11];
             [encoder setBuffer:staging offset:p->matches atIndex:12];
+            // The packed path needs 16 * width half values until gate/up
+            // completes. The subsequent down grid owns slots * width floats.
+            [encoder setBuffer:staging offset:p->output atIndex:13];
             [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(count * SimdWidth, 1, 1)];
         } else if (fast_sel) {
             id<MTLComputePipelineState> sel = linear->pipelines[ResidentSelect256];
@@ -260,16 +267,20 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
         bool parallel_q8 = s.flags == (ResidentRoutedQ8 | ResidentSharedQ8) &&
             s.width == 2048u && s.hidden == 512u && linear->resident_gate_up_q8_k4 != nil;
         id<MTLComputePipelineState> gu = parallel_q8 ? linear->resident_gate_up_q8_k4 : linear->pipelines[ResidentGateUpFlex];
+        if (packed_q8) gu = linear->resident_gate_up_q8_packed;
         [encoder setComputePipelineState:gu];
         [encoder setBytes:&s length:sizeof(s) atIndex:0];
         [encoder setBuffer:staging offset:p->selected atIndex:1];
         [encoder setBuffer:staging offset:match_off atIndex:2];
-        [encoder setBuffer:staging offset:route->jobs[6].input atIndex:3];
+        [encoder setBuffer:staging offset:(packed_q8 ? p->output : route->jobs[6].input) atIndex:3];
         [encoder setBuffer:staging offset:p->hidden atIndex:4];
         [encoder setBuffer:staging offset:p->status atIndex:5];
         [encoder setBytes:&gu_mode length:sizeof(gu_mode) atIndex:6];
         [encoder setBuffer:staging offset:p->status + sizeof(uint32_t) atIndex:7];
-        if (parallel_q8) {
+        if (packed_q8) {
+            [encoder dispatchThreadgroupsWithIndirectBuffer:staging indirectBufferOffset:p->matches
+                                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (parallel_q8) {
             [encoder dispatchThreadgroups:MTLSizeMake(s.hidden, count * (s.k + 1u), 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
@@ -280,7 +291,7 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
         if (prof && prof->detailed) { prof_stage(prof, command, encoder_ref, ProfMoeDown); encoder = *encoder_ref; }
         else staging_barrier(linear, encoder);
 
-        id<MTLComputePipelineState> dn = linear->pipelines[ResidentDownFlex];
+        id<MTLComputePipelineState> dn = packed_q8 ? linear->resident_down_q8_packed : linear->pipelines[ResidentDownFlex];
         size_t dthreads = dn.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
         [encoder setComputePipelineState:dn];
         [encoder setBytes:&s length:sizeof(s) atIndex:0];
@@ -291,8 +302,13 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
         [encoder setBuffer:staging offset:p->status atIndex:5];
         [encoder setBytes:&use_m length:sizeof(use_m) atIndex:6];
         [encoder setBuffer:staging offset:p->status + sizeof(uint32_t) atIndex:7];
-        [encoder dispatchThreads:MTLSizeMake((size_t)(s.width / 2u) * SimdWidth, count * (s.k + 1u), 1)
-             threadsPerThreadgroup:MTLSizeMake(dthreads, 1, 1)];
+        if (packed_q8) {
+            [encoder dispatchThreadgroupsWithIndirectBuffer:staging indirectBufferOffset:p->matches + 4u * sizeof(uint32_t)
+                                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [encoder dispatchThreads:MTLSizeMake((size_t)(s.width / 2u) * SimdWidth, count * (s.k + 1u), 1)
+                 threadsPerThreadgroup:MTLSizeMake(dthreads, 1, 1)];
+        }
         if (!defer_combine) {
             if (prof && prof->detailed) { prof_stage(prof, command, encoder_ref, ProfMoeCombine); encoder = *encoder_ref; }
             else staging_barrier(linear, encoder);
@@ -630,7 +646,7 @@ bool emlx_resident_moe_recover(void *handle, CachedExperts *cache,
         size_t inject_sel_off = inject_ready ? inject_scratch : route.jobs[3].result;
         bool encoded = encode_cached(linear, command, &encoder, NULL, cache, &route,
                                      fuse_shared ? &shared_gate : NULL, shared_buf,
-                                     false, x_h_ready, count, stop, inject_sel_off, &experts);
+                                     false, x_h_ready, false, count, stop, inject_sel_off, &experts);
         [encoder endEncoding];
         if (!encoded) {
             return false;

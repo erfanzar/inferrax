@@ -2603,6 +2603,20 @@ mod tests {
     use super::{inner_checkpoint, mtp_effective_cap, mtp_eviction_backoff};
 
     #[test]
+    fn matching_placeholder_ids_do_not_allow_partial_or_changed_image_reuse() {
+        use super::{ImageSpanKey, multimodal_lcp};
+        let ids = [1, 2, 3, 4, 4, 4, 5, 4, 4, 6];
+        let first = ImageSpanKey { start: 3, n_tokens: 3, hash: 11 };
+        let second = ImageSpanKey { start: 7, n_tokens: 2, hash: 12 };
+        let changed = ImageSpanKey { hash: 13, ..second };
+        let both = [first, second];
+        assert_eq!(multimodal_lcp(&ids, &both, &ids, &[first, changed]), second.start);
+        assert_eq!(multimodal_lcp(&ids, &both, &ids, &[]), first.start);
+        assert_eq!(multimodal_lcp(&ids, &both, &ids[..5], &both), first.start);
+        assert_eq!(multimodal_lcp(&ids, &both, &ids, &both), ids.len());
+    }
+
+    #[test]
     fn inner_checkpoint_stays_on_the_grid_and_clear_of_the_boundary() {
         assert_eq!(inner_checkpoint(28_820, 4096), Some(24_576));
         // Slightly different tool lists share one position.
