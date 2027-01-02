@@ -64,6 +64,8 @@ pub(crate) struct PrefillPreMoeDesc {
     pub shared_jobs: [NativeProjection; 3],
     pub shared_hidden: u32,
     pub kv_reserve_toks: u32,
+    pub gyro: *mut c_void,
+    pub gyro_layer: usize,
 }
 
 #[repr(C)]

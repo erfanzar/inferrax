@@ -79,6 +79,8 @@ typedef struct {
     Projection shared_jobs[3];
     uint32_t shared_hidden;
     uint32_t kv_reserve_toks;
+    void *gyro;
+    size_t gyro_layer;
 } PrefillPreMoeDesc;
 
 typedef struct {
@@ -433,15 +435,15 @@ static bool prefill_ensure_arena(EmlxLinear *linear, size_t P, size_t width, cha
         a->x_slab         = prefill_alloc(dev, a->x_slab,         S * width * sizeof(float),     shared);
         a->x_slab_h       = prefill_alloc(dev, a->x_slab_h,       S * width * sizeof(uint16_t),  priv);
         a->x_slab_sum     = prefill_alloc(dev, a->x_slab_sum,     S * (width / 64) * sizeof(float), priv);
-        a->qkv            = prefill_alloc(dev, a->qkv,            S * 8192 * sizeof(float),      priv);
-        a->z_or_k         = prefill_alloc(dev, a->z_or_k,         S * 4096 * sizeof(float),      priv);
+        a->qkv            = prefill_alloc(dev, a->qkv,            S * (width==2560?12288:8192) * sizeof(float),      priv);
+        a->z_or_k         = prefill_alloc(dev, a->z_or_k,         S * (width==2560?6144:4096) * sizeof(float),      priv);
         a->b_or_v         = prefill_alloc(dev, a->b_or_v,         S * 1024 * sizeof(float),      priv);
         a->a_buf          = prefill_alloc(dev, a->a_buf,          S * 128 * sizeof(float),       priv);
-        a->attn_out       = prefill_alloc(dev, a->attn_out,       S * 4096 * sizeof(float),      priv);
-        a->attn_out_h     = prefill_alloc(dev, a->attn_out_h,     S * 4096 * sizeof(uint16_t),   priv);
-        a->attn_out_sum   = prefill_alloc(dev, a->attn_out_sum,   S * 64 * sizeof(float),        priv);
+        a->attn_out       = prefill_alloc(dev, a->attn_out,       S * (width==2560?6144:4096) * sizeof(float),      priv);
+        a->attn_out_h     = prefill_alloc(dev, a->attn_out_h,     S * (width==2560?6144:4096) * sizeof(uint16_t),   priv);
+        a->attn_out_sum   = prefill_alloc(dev, a->attn_out_sum,   S * (width==2560?96:64) * sizeof(float),        priv);
         a->y_slab         = prefill_alloc(dev, a->y_slab,         S * width * sizeof(float),     priv);
-        a->router_logits  = prefill_alloc(dev, a->router_logits,  S * 256 * sizeof(float),       priv);
+        a->router_logits  = prefill_alloc(dev, a->router_logits,  S * (width==2560?512:256) * sizeof(float),       priv);
         a->ple_embeds     = prefill_alloc(dev, a->ple_embeds,     S * 256 * sizeof(float),       shared);
         a->ple_embeds_h   = prefill_alloc(dev, a->ple_embeds_h,   S * 256 * sizeof(uint16_t),    priv);
         a->ple_embeds_sum = prefill_alloc(dev, a->ple_embeds_sum, S * 4 * sizeof(float),         priv);
@@ -796,7 +798,7 @@ float *emlx_prefill_begin_1s_map(void *handle, size_t P, size_t width,
                                  char *error, size_t capacity) {
     @autoreleasepool {
         EmlxLinear *linear = (__bridge EmlxLinear *)handle;
-        if (!P || width != 2048) {
+        if (!P || (width != 2048 && width != 2560)) {
             report(error, capacity, @"Invalid prefill begin shape");
             return NULL;
         }
@@ -825,6 +827,7 @@ bool emlx_prefill_begin(void *handle, const float *res_host, size_t P, size_t wi
     return true;
 }
 
+#include "gyro_slab.inc"
 bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                                 uint32_t *out_top_ids, float *out_top_wts,
                                 float *capture_dst, uint32_t capture_start, uint32_t capture_len,
@@ -837,6 +840,10 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
         size_t width = a->width;
         size_t ch = 4 * width;
 
+        if (width==2560 && (!desc->gyro || desc->gyro_layer>=48 || desc->top_k!=10 ||
+            desc->experts!=512 || P>2048 || a->pso_hc_norm_2048.maxTotalThreadsPerThreadgroup<640)) {
+            report(error,capacity,@"Unsupported Gyro slab geometry"); return false;
+        }
         // Ensure KV or DeltaNet state buffer can hold the full [pos0 .. pos0 + P - 1] range ONCE.
         id<MTLCommandBuffer> cmd = sync_command_buffer(linear->queue);
         if (!cmd) { report(error, capacity, @"Could not create prefill command buffer"); return false; }
@@ -1002,7 +1009,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
             a->qsa_qk_h = prefill_alloc(dev, a->qsa_qk_h, qk_bytes / 2u, MTLResourceStorageModePrivate);
             size_t max_blk_all = ((size_t)desc->shape.pos + P) / (size_t)desc->qsa.compress_ratio;
             if (max_blk_all > (size_t)desc->qsa.block_topk) {
-                if (max_blk_all > 32768u) qsa_sub_chunk = 256u;
+                if (max_blk_all > 32768u && !desc->gyro) qsa_sub_chunk = 256u;
                 else if (max_blk_all > 16384u) qsa_sub_chunk = 512u;
                 else if (max_blk_all > 8192u) qsa_sub_chunk = 1024u;
                 else qsa_sub_chunk = (uint32_t)MIN(a->slab_cap, (size_t)2048u);
@@ -1221,7 +1228,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
             [enc setBuffer:a->invalid_flag offset:0 atIndex:6];
             [enc setBuffer:a->hc_h offset:0 atIndex:7];
             [enc setBuffer:a->hc_sum offset:0 atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake(4u * m, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(4u * m, 1, 1) threadsPerThreadgroup:MTLSizeMake(width/4, 1, 1)];
 
             Projection hc0_pair[2] = {desc->hc_attn[0], desc->hc_attn[2]};
             id<MTLBuffer> hc0_y[2] = {a->hc_down_out, a->hc_inj_tmp};
@@ -1767,7 +1774,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
             [enc setBuffer:a->invalid_flag offset:0 atIndex:6];
             [enc setBuffer:a->hc_h offset:0 atIndex:7];
             [enc setBuffer:a->hc_sum offset:0 atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake(4u * m, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(4u * m, 1, 1) threadsPerThreadgroup:MTLSizeMake(width/4, 1, 1)];
 
             size_t inj_off = off * 4 * sizeof(float);
             Projection hc1_pair[2] = {desc->hc_mlp[0], desc->hc_mlp[2]};
@@ -1836,6 +1843,15 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                     PREFILL_PRE_MOE_CLEANUP();
                     return false;
                 }
+            }
+            if(desc->gyro){
+                if(!gyro_slab(linear,enc,desc,a,m,off)){
+                    PREFILL_PRE_MOE_CLEANUP();
+                    report(error,capacity,@"Gyro prefill scratch too small");
+                    return false;
+                }
+                SP_MARK(7);
+                continue;
             }
             struct { uint32_t width, hidden, experts, k, normalize, flags; } rs = {
                 (uint32_t)width, 0u, desc->experts, desc->top_k, desc->normalize, 0u
@@ -2008,8 +2024,8 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
         }
 #endif
         if (desc->qk_slot) *desc->qk_slot = qk_slot;
-        memcpy(out_top_ids, a->top_ids_all.contents, P * (size_t)desc->top_k * sizeof(uint32_t));
-        memcpy(out_top_wts, a->top_wts_all.contents, P * (size_t)desc->top_k * sizeof(float));
+        if(!desc->gyro) memcpy(out_top_ids, a->top_ids_all.contents, P * (size_t)desc->top_k * sizeof(uint32_t));
+        if(!desc->gyro) memcpy(out_top_wts, a->top_wts_all.contents, P * (size_t)desc->top_k * sizeof(float));
         if (capture_dst && capture_len > 0) {
             memcpy(capture_dst, a->capture_buf.contents, (size_t)capture_len * width * sizeof(float));
         }
@@ -2492,7 +2508,7 @@ bool emlx_prefill_finish(void *handle, const PrefillFinalDesc *desc, float *out_
             [enc setBuffer:a->invalid_flag offset:0 atIndex:6];
             [enc setBuffer:a->hc_h offset:0 atIndex:7];
             [enc setBuffer:a->hc_sum offset:0 atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake(4u * m, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(4u * m, 1, 1) threadsPerThreadgroup:MTLSizeMake(width/4, 1, 1)];
 
             if (!prefill_encode_proj(enc, a, &desc->hc_down, a->hc_norm, 0, a->hc_h, 0, a->hc_sum, 0,
                                      a->hc_down_out, 0, m, error, capacity)) {

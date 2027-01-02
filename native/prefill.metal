@@ -1319,29 +1319,29 @@ kernel void prefill_hc_norm_2048(constant HcShape &s [[buffer(0)]],
                                  uint lane [[thread_index_in_simdgroup]],
                                  uint tid [[thread_index_in_threadgroup]]) {
     (void)out_sum;
-    threadgroup float partials[16], inv;
+    threadgroup float partials[20], inv;
     uint row = group / 4u;
-    ulong start4 = ulong(group) * 512u;
+    ulong start4 = ulong(group) * (s.width/4u);
     bool do_inj = (s.inject & 1u) != 0u;
     bool skip_f32 = (s.inject & 2u) != 0u;
     float scale = do_inj ? 2.0f * logistic(logits[group] * 0.25f) : 0.0f;
     float4 x = streams4[start4 + tid];
     if (do_inj) {
-        x += scale * attention4[ulong(row) * 512u + tid];
+        x += scale * attention4[ulong(row) * (s.width/4u) + tid];
         streams4[start4 + tid] = x;
     }
     float sum = simd_sum(dot(x, x));
     if (lane == 0) partials[tid >> 5] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < 32) {
-        float squares = simd_sum(lane < 16 ? partials[lane] : 0.0f);
+        float squares = simd_sum(lane < s.width/128u ? partials[lane] : 0.0f);
         if (tid == 0) {
             if (!isfinite(squares)) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
-            inv = 1.0f / sqrt(squares / 2048.0f + s.eps);
+            inv = 1.0f / sqrt(squares / float(s.width) + s.eps);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float4 w = weights4[(group & 3u) * 512u + tid];
+    float4 w = weights4[(group & 3u) * (s.width/4u) + tid];
     float4 y = x * inv * (float4(1.0f) + w);
     bool bad = !isfinite(y.x) || !isfinite(y.y) || !isfinite(y.z) || !isfinite(y.w);
     if (!skip_f32) normalized4[start4 + tid] = y;

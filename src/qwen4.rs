@@ -1795,6 +1795,7 @@ impl Ple {
                 }
             }
             c.prefetch_rows_by_id(&prefetch_reqs);
+            if let Some(g) = &c.gyro { g.prefetch(&chunk_rows); }
             for &(s_idx, local_row) in &chunk_rows {
                 let shard = &m.shard_names[s_idx];
                 let len = match m.shard_ids[s_idx] {
@@ -1834,6 +1835,7 @@ impl Ple {
         }
         c.prefetch_rows_by_id(&prefetch_reqs);
         let mut embeds = Vec::with_capacity(tokens.len() * m.embed_dim);
+        if let Some(g) = &c.gyro { g.prefetch(&plan); }
         for &(s_idx, local_row) in &plan {
             let shard = &m.shard_names[s_idx];
             let len = match m.shard_ids[s_idx] {

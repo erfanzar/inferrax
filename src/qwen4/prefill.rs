@@ -68,7 +68,7 @@ fn ensure_layer_binding(c: &Checkpoint, layer: &mut Layer) -> Option<Rc<CachedRo
         None => c.cached_f32_buffer(&m.norm_names[1]).ok()??,
     };
     let attn_mats = layer.block.resident_matrices(c)?;
-    let selector = layer.block.mlp.selector(mixers[6].width, mixers[6].rows);
+    let selector = if c.gyro.is_some() { Some((10, true)) } else { layer.block.mlp.selector(mixers[6].width, mixers[6].rows) };
     let state = layer.block.resident_state()?;
     let cached = build_cached_bindings(
         state,
@@ -103,7 +103,8 @@ impl Qwen4 {
         _emit: bool,
         mm: Option<&PromptMultimodal>,
     ) -> Result<Option<PrefillOut>, String> {
-        if c.gyro.is_some() { return Ok(None); }
+        let gyro = c.gyro.is_some();
+        if gyro && (!c.gyro.as_ref().unwrap().resident || std::env::var_os("IR_GYRO_SLAB").is_none()) { return Ok(None); }
         let prof = std::env::var_os("EMLX_PREFILL_PROF").is_some();
         let skip = |why: &str| {
             if prof {
@@ -112,14 +113,14 @@ impl Qwen4 {
             Ok(None)
         };
         let min_tok = prefill_min_tokens();
-        if min_tok == 0 || tokens.len() < min_tok || self.width != 2048 || !c.supports_resident_projections() {
+        if min_tok == 0 || tokens.len() < min_tok || self.width != (if gyro { 2560 } else { 2048 }) || !c.supports_resident_projections() {
             return skip("min_tok_or_width");
         }
         let gpu = match c.gpu() {
             Ok(g) if g.prefill_supported() => g,
             _ => return skip("gpu_unsupported"),
         };
-        let Some(cache_budget) = c.prefill_expert_budget() else {
+        let Some(cache_budget) = (if gyro { Some(0) } else { c.prefill_expert_budget() }) else {
             return skip("expert_cache");
         };
         let num_layers = self.layers.len();
@@ -140,7 +141,7 @@ impl Qwen4 {
             if shape.conv == 0 && (shape.dk == 0 || shape.dk > 256 || !shape.dk.is_multiple_of(64)) {
                 return skip(&format!("layer{li}_bad_dk"));
             }
-            if layer.block.mlp.prefill_meta(c, self.width).is_none() {
+            if !gyro && layer.block.mlp.prefill_meta(c, self.width).is_none() {
                 return skip(&format!("layer{li}_no_prefill_meta"));
             }
             if let Some(ple) = &layer.ple {
@@ -185,8 +186,17 @@ impl Qwen4 {
         };
 
         // Pre-resolve shared expert NativeProjections per layer.
+        let mut gyro_objs = Vec::new();
         let mut shared_projs: Vec<[NativeProjection; 3]> = Vec::with_capacity(num_layers);
         for (li, layer) in self.layers.iter().enumerate() {
+            if gyro {
+                let (_, table) = layer.block.mlp.gyro_experts(c)?.ok_or("missing resident Gyro")?;
+                let (obj, idx) = table.gyro.ok_or("missing resident Gyro mapping")?;
+                if idx != li { return Err("Gyro layer order mismatch".into()); }
+                gyro_objs.push(obj);
+                shared_projs.push([NativeProjection::zeroed(); 3]);
+                continue;
+            }
             let (_, shared_names, _, _, _, _, _) = layer
                 .block
                 .mlp
@@ -274,6 +284,7 @@ impl Qwen4 {
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&v| v >= 256)
             .unwrap_or(default_outer);
+        let outer_max = if gyro { outer_max.min(2048) } else { outer_max };
         while slab_off < tokens.len() {
             let p = (tokens.len() - slab_off).min(outer_max);
             let slab_tokens = &tokens[slab_off..slab_off + p];
@@ -313,7 +324,7 @@ impl Qwen4 {
                     return Err("interrupted".into());
                 }
                 let binding = &layer_bindings[i];
-                let (switch_names_owned, hidden, experts, top_k, normalize, moe_flags) = {
+                let (switch_names_owned, hidden, experts, top_k, normalize, moe_flags) = if gyro { (Default::default(),640,512,10,true,0) } else {
                     let (sw, _, h, e, k, n, fl) = self.layers[i]
                         .block
                         .mlp
@@ -445,7 +456,9 @@ impl Qwen4 {
                         mrope_axis_lo: mp_lo,
                         mrope_axis_hi: mp_hi,
                         shared_jobs: shared_projs[i],
-                        shared_hidden: hidden as u32,
+                        shared_hidden: if gyro {0} else {hidden as u32},
+                        gyro: gyro_objs.get(i).copied().unwrap_or(ptr::null_mut()),
+                        gyro_layer: i,
                         kv_reserve_toks: (start + tokens.len() + 256).min(self.limit) as u32,
                     };
                     let cap_slice = (cap_local_len > 0).then_some(&mut cap_scratch[..cap_local_len as usize * width]);
@@ -481,6 +494,7 @@ impl Qwen4 {
                     }
                 }
 
+                if gyro { continue; }
                 // 3. Zero-allocation counting sort of P * top_k assignments by expert_id (0..255)!
                 let tc0 = prof.then(std::time::Instant::now);
                 let total_assign = p * top_k;

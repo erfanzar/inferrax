@@ -32,6 +32,7 @@ unsafe extern "C" {
 }
 pub(crate) struct Gyro {
     bound: std::cell::Cell<u64>,
+    hot: std::cell::RefCell<Vec<(usize, [u8; 170])>>,
     pub(crate) resident: bool,
     obj: *mut c_void,
     weights: Mmap,
@@ -133,6 +134,7 @@ impl Gyro {
         Ok(Some(Self {
             obj,
             bound: std::cell::Cell::new(0),
+            hot: std::cell::RefCell::new(vec![(usize::MAX, [0; 170]); 32768]),
             resident: std::env::var_os("IR_GYRO_LEGACY").is_none(),
             weights,
             layers,
@@ -178,14 +180,48 @@ impl Gyro {
         }
         Ok(self.obj)
     }
+    // Bounded cache of raw Q8_0 rows. Sort cold reads by SSD offset, but
+    // preserve the original token/head order when assembling the embeddings.
+    pub(crate) fn prefetch(&self, rows: &[(usize, usize)]) {
+        use std::os::fd::AsRawFd;
+        if rows.len() < 64 {
+            return;
+        }
+        let hot = self.hot.borrow();
+        let mut offsets: Vec<_> = rows
+            .iter()
+            .filter(|&&(shard, r)| shard == 0 && r < 320001536 && hot[r % hot.len()].0 != r)
+            .map(|&(_, r)| (self.offset + r as u64 * 170) as i64)
+            .collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+        if !offsets.is_empty() {
+            let fds = vec![self.ple.as_raw_fd(); offsets.len()];
+            let lens = vec![170i32; offsets.len()];
+            unsafe {
+                crate::checkpoint::emlx_rdadvise_batch(
+                    fds.as_ptr(),
+                    offsets.as_ptr(),
+                    lens.as_ptr(),
+                    offsets.len(),
+                )
+            }
+        }
+    }
     pub(crate) fn row(&self, row: usize, dst: &mut Vec<f32>) -> Result<usize, String> {
         if row >= 320001536 {
             return Err("PLE row out of bounds".into());
         }
-        let mut buf = [0; 170];
-        self.ple
-            .read_exact_at(&mut buf, self.offset + row as u64 * 170)
-            .map_err(io)?;
+        let mut hot = self.hot.borrow_mut();
+        let index = row % hot.len();
+        let (id, buf) = &mut hot[index];
+        if *id != row {
+            *id = usize::MAX;
+            self.ple
+                .read_exact_at(buf, self.offset + row as u64 * 170)
+                .map_err(io)?;
+            *id = row;
+        }
         for b in buf.chunks_exact(34) {
             let d = half::f16::from_le_bytes([b[0], b[1]]).to_f32();
             dst.extend(b[2..].iter().map(|&q| q as i8 as f32 * d));

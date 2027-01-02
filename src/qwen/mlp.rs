@@ -289,7 +289,7 @@ impl Mlp {
         Some((switch_names, shared_names, hidden, routing.experts, routing.top_k, routing.normalize, flags))
     }
 
-    pub(super) fn gyro_experts<'a>(&'a self, c: &'a Checkpoint)
+    pub(crate) fn gyro_experts<'a>(&'a self, c: &'a Checkpoint)
         -> Result<Option<(&'a [String; 3], crate::linear::attention::ResidentExperts<'a>)>, String> {
         let Some(g) = c.gyro.as_ref().filter(|g| g.resident) else { return Ok(None) };
         let r = self.inner.routed.as_ref().ok_or("missing Gyro router")?;

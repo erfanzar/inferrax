@@ -2,7 +2,8 @@
 @public
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> gu,rotate,down,sel,inp,rgu,rdn,rrot,pair,pgu,pdn;
+    id<MTLComputePipelineState> gu,rotate,down,sel,inp,rgu,rdn,rrot,pair,pgu,pdn,reset,group,bgu,bdn;
+    id<MTLBuffer> scratch;
     id<MTLBuffer> lut, signs, layers[48], shared[48];
     uint32_t offsets[48][3];
 }
@@ -31,6 +32,13 @@ void *gyro_create(const char *src,size_t len,const void *lut,const void *signs) 
             o->pgu=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_pair_gu"] error:&err];
             o->pdn=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_pair_down"] error:&err];
             if(!o->pair||!o->pgu||!o->pdn)return NULL;
+        }
+        if(getenv("IR_GYRO_SLAB")){
+            o->reset=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_reset"] error:&err];
+            o->group=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_group"] error:&err];
+            o->bgu=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_batch_gu"] error:&err];
+            o->bdn=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_batch_dn"] error:&err];
+            if(!o->reset||!o->group||!o->bgu||!o->bdn)return NULL;
         }
         o->lut=[o->device newBufferWithBytes:lut length:8192 options:0];
         o->signs=[o->device newBufferWithBytes:signs length:12800 options:0];

@@ -34,7 +34,7 @@ static bool plan_cached(const CachedExperts *cache, size_t count, size_t cursor,
     ResidentMoE s = cache->shape;
     if (cache->gyro) {
         if (cache->gyro_layer>=48 || s.width!=2560 || s.hidden!=640 || s.experts!=512 ||
-            s.k!=10 || !s.normalize || !count || count>16) return false;
+            s.k!=10 || !s.normalize || !count || count>1024) return false;
     } else if (!s.width || s.width % 256 || s.hidden % 256 ||
         s.experts > 256 || !s.k || s.k > s.experts || s.k > 8) return false;
     // The Flex kernels address each routed Q8 plane as [u8 | BF16 scales |
@@ -117,7 +117,9 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
     ResidentMoE s = cache->shape;
     uint8_t *storage = staging.contents;
     if (cache->gyro) {
-        encode_gyro(linear, encoder, cache, route, p, count, prof, command, encoder_ref);
+        memset(storage+p->status,0,8);
+        encode_gyro(linear, encoder, cache, route, p, count, prof, command, encoder_ref,
+                    staging,staging,staging,staging,staging,p->status+4);
         if (prof && prof->detailed) prof_stage(prof, command, encoder_ref, ProfMoeCombine);
         encoder = *encoder_ref;
     } else {

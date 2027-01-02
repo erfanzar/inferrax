@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 // A SIMD group evaluates one row. Each lane owns a circular 15-bit state.
@@ -53,7 +54,7 @@ kernel void gyro_select(device const float *logits [[buffer(0)]], device const f
  bool bad=false;
  for(uint j=0;j<16;j++){v[j]=logits[r*512+j*32+lane];bad|=!isfinite(v[j]);}
  if(simd_any(bad)||!isfinite(shared[r])) {
-    if(!lane)atomic_fetch_or_explicit(errors,1u<<r,memory_order_relaxed);
+    if(!lane)atomic_fetch_or_explicit(errors,1u<<(r&31),memory_order_relaxed);
  }
  if(lane<4) {
     uint i=r*4+lane;
@@ -209,3 +210,108 @@ kernel void gyro_pair_down(device const uchar *plane [[buffer(0)]],device const 
  else d=tq_dot(plane+offset[2]+(ids[i]*2560+g.x)*170,mid+i*160,lut,l,5);
  if(!l)out[i*2560+g.x]=d;
 }
+
+// Prefill groups sixteen tokens that use the same expert, including the shared path.
+// Sorting only changes work assignment. Results are scattered back to rank order.
+kernel void gyro_reset(device atomic_uint *count [[buffer(0)]]) {
+    atomic_store_explicit(count,0,memory_order_relaxed);
+}
+kernel void gyro_group(device const uint *ids [[buffer(0)]], device atomic_uint *counter [[buffer(1)]],
+ constant uint &n [[buffer(2)]], uint j [[threadgroup_position_in_grid]], uint l [[thread_index_in_threadgroup]]) {
+    threadgroup uint slots[1024],base;
+    threadgroup atomic_uint used;
+    if(!l)atomic_store_explicit(&used,0,memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint i=l;i<n*11;i+=256){
+        if(ids[i]==j){
+            uint k=atomic_fetch_add_explicit(&used,1,memory_order_relaxed);
+            if(k<1024)slots[k]=i;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint size=min(atomic_load_explicit(&used,memory_order_relaxed),1024u);
+    if(!l)base=atomic_fetch_add_explicit(counter,(size+15)/16,memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device uint *groups=(device uint*)counter;
+    for(uint k=l;k<((size+15)/16)*16;k+=256)
+        groups[4+base*16+k]=k<size?slots[k]:0xffffffffu;
+}
+
+// One 16-token by 32-output tile. Consume each trellis block once per tile.
+// Gate/up share the same 16x128 activation tile and accumulate in FP32.
+template<bool GU>
+inline void gyro_slab_mm(device const uchar *plane,device const float4 *x,
+ device const uint *ids,device const half2 *lut,device float *y,constant uint *off,
+ device const float4 *raw,device const ushort4 *sh,device const uint *groups,
+ uint3 g,uint tid,uint sg,uint lane,threadgroup half *a,threadgroup half *w,threadgroup float *c){
+    if(g.y>=groups[0])return;
+    device const uint *slots=groups+4+16*g.y;
+    uint expert=ids[slots[0]],row0=g.x*32;
+    constexpr uint B=GU?20:5;
+    constexpr uint N=GU?640:2560;
+    constexpr uint P=GU?2:1;
+    simdgroup_float8x8 acc[P][2];
+    for(uint p=0;p<P;p++)for(uint t=0;t<2;t++)
+        acc[p][t]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for(uint block=0;block<B;block++){
+        for(uint t=sg;t<16;t+=4){
+            uint slot=slots[t];
+            float4 v=0;
+            if(slot!=0xffffffffu){
+                uint i=((GU?slot/11:slot)*B+block)*32+lane;
+                v=(GU && expert==512)?raw[i]:x[i];
+            }
+            ((threadgroup half4*)a)[t*32+lane]=half4(v);
+        }
+        for(uint p=0;p<P;p++){
+            for(uint r=sg;r<32;r+=4){
+                uint ix=(row0+r)*B+block;
+                half4 weight;
+                if(expert==512){
+                    uint i=(GU?p:2)*640*640+ix*32+lane;
+                    weight=half4(as_type<float4>(uint4(sh[i])<<16));
+                }else{
+                    device const uchar *q=plane+off[GU?p:2]+(expert*N*B+ix)*34;
+                    uint key=((uint(q[2+((lane+31)&31)])<<8)|uint(q[2+lane]))&32767;
+                    uint h=key*0x9e3779b1u;
+                    weight=half4(lut[h>>21],lut[(h>>10)&2047])*(*((device const half*)q));
+                }
+                ((threadgroup half4*)w)[(p*32+r)*32+lane]=weight;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for(uint k=0;k<128;k+=8){
+            simdgroup_half8x8 lhs[2];
+            for(uint t=0;t<2;t++)simdgroup_load(lhs[t],a+1024*t+k,128);
+            for(uint p=0;p<P;p++){
+                simdgroup_half8x8 rhs;
+                simdgroup_load(rhs,w+p*4096+sg*1024+k,128,ulong2(0,0),true);
+                for(uint t=0;t<2;t++)
+                    simdgroup_multiply_accumulate(acc[p][t],lhs[t],rhs,acc[p][t]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for(uint p=0;p<P;p++)for(uint t=0;t<2;t++)
+        simdgroup_store(acc[p][t],c+p*512+t*256+sg*8,32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint i=tid;i<512;i+=128){
+        uint slot=slots[i/32];
+        if(slot!=0xffffffffu){
+            float z=c[i];
+            if(GU)z=z*c[i+512]/(1.f+exp(-z));
+            y[slot*N+row0+i%32]=z;
+        }
+    }
+}
+#define GYRO_SLAB_KERNEL(NAME,GU) \
+kernel void NAME(device const uchar *plane [[buffer(0)]],device const float4 *x [[buffer(1)]], \
+ device const uint *ids [[buffer(2)]],device const half2 *lut [[buffer(3)]],device float *y [[buffer(4)]], \
+ constant uint *off [[buffer(5)]],device const float4 *raw [[buffer(6)]],device const ushort4 *sh [[buffer(7)]], \
+ device const uint *groups [[buffer(8)]],uint3 g [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]], \
+ uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]){ \
+    threadgroup half a[2048],w[GU?8192:4096];threadgroup float c[GU?1024:512]; \
+    gyro_slab_mm<GU>(plane,x,ids,lut,y,off,raw,sh,groups,g,tid,sg,lane,a,w,c); \
+}
+GYRO_SLAB_KERNEL(gyro_batch_gu,true)
+GYRO_SLAB_KERNEL(gyro_batch_dn,false)
