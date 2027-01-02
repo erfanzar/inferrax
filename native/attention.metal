@@ -4204,15 +4204,15 @@ kernel void qsa_union_blocks(constant QsaShape &qsa [[buffer(0)]],
     constexpr uint CHUNK_BLKS = 15872u;
     threadgroup atomic_uint ht[CHUNK_BLKS / per_word];
     threadgroup uint sg_cnt[8];
-    threadgroup uint tg_base_out;
 
     // Each group fits Bits * topk entries in the existing allocation.
     uint first = group * Bits;
     uint end = min(first + Bits, p.span);
     uint base = first * qsa.block_topk;
     uint max_cb = p.pad1 ? (p.pos0 / qsa.compress_ratio) : ((p.pos0 + end) / qsa.compress_ratio);
-    if (tid == 0u) tg_base_out = 0u;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Each SIMD can finish emitting a chunk at a different time. Keep
+    // the running offset private so the last lane never races readers.
+    uint emitted = 0u;
 
     for (uint c_start = 0u; c_start < max_cb; c_start += CHUNK_BLKS) {
         uint c_len = min(CHUNK_BLKS, max_cb - c_start);
@@ -4253,12 +4253,13 @@ kernel void qsa_union_blocks(constant QsaShape &qsa [[buffer(0)]],
         if (lane == 0u) sg_cnt[sg] = sg_tot;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        uint sg_off = 0u;
+        uint pos = emitted + simd_prefix_exclusive_sum(my_cnt);
         #pragma clang loop unroll(full)
         for (uint k = 0u; k < 8u; ++k) {
-            if (k < sg) sg_off += sg_cnt[k];
+            uint count = sg_cnt[k];
+            if (k < sg) pos += count;
+            emitted += count;
         }
-        uint pos = tg_base_out + sg_off + simd_prefix_exclusive_sum(my_cnt);
         for (uint w = w0; w < w1; ++w) {
             uint v = atomic_load_explicit(&ht[w], memory_order_relaxed);
             if (!v) continue;
@@ -4269,10 +4270,9 @@ kernel void qsa_union_blocks(constant QsaShape &qsa [[buffer(0)]],
                 if (rows) union_entries[base + pos++] = uint2(b0 + j, rows << first);
             }
         }
-        if (tid == 255u) tg_base_out = pos;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (tid == 0u) union_count[group] = tg_base_out;
+    if (tid == 0u) union_count[group] = emitted;
 }
 
 template [[host_name("qsa_union_verify_blocks")]]
