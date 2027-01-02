@@ -1,6 +1,18 @@
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
+#ifndef GYRO_MPP
+#define GYRO_MPP 0
+#endif
+#if GYRO_MPP
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
 using namespace metal;
+
+inline half4 gyro_point(device const half2 *lut,uint key){
+    uint h=key*0x9e3779b1u;
+    return half4(lut[h>>21],lut[(h>>10)&2047]);
+}
 
 // A SIMD group evaluates one row. Each lane owns a circular 15-bit state.
 inline float tq_dot(device const uchar *w, device const float4 *x,
@@ -8,8 +20,7 @@ inline float tq_dot(device const uchar *w, device const float4 *x,
     float v=0;
     for(uint b=0;b<blocks;b++,w+=34) {
         uint state=(uint(w[2+((lane+31)&31)])<<8)|uint(w[2+lane]);
-        uint s=(state&32767u)*0x9e3779b1u;
-        float4 point=float4(float2(lut[s>>21]),float2(lut[(s>>10)&2047]));
+        float4 point=float4(gyro_point(lut,state&32767u));
         v+=float(*((device const half*)w))*dot(point,x[b*32+lane]);
     }
     return simd_sum(v);
@@ -157,8 +168,7 @@ inline float2 tq_pair(device const uchar *w,device const float4 *a,device const 
  for(uint i=0;i<blocks;i++,w+=34){
     uint q=w[lane+2],prev=simd_shuffle_up(q,1);
     uint state=(((lane?prev:uint(w[33]))<<8)|q)&32767u;
-    uint hash=state*0x9e3779b1u;
-    float4 v=float4(float2(lut[hash>>21]),float2(lut[(hash>>10)&2047]));
+    float4 v=float4(gyro_point(lut,state));
     uint u=i*32+lane;
     acc+=float(*((device const half*)w))*float2(dot(v,a[u]),dot(v,b[u]));
  }
@@ -250,6 +260,53 @@ inline void gyro_slab_mm(device const uchar *plane,device const float4 *x,
     constexpr uint B=GU?20:5;
     constexpr uint N=GU?640:2560;
     constexpr uint P=GU?2:1;
+#if GYRO_MPP
+    // One SIMD group per 16x32 tile. Only the gathered activations use
+    // threadgroup memory. Decode each trellis point into four adjacent
+    // elements of the 64x32 MPP right operand on Apple GPU family 10.
+    constexpr auto desc=mpp::tensor_ops::matmul2d_descriptor(
+        16,32,64,false,true,false,mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc,execution_simdgroup> op;
+    auto lhs=tensor<threadgroup half,dextents<int,2>,tensor_inline>(a,dextents<int,2>(64,16));
+    auto rhs=op.template get_right_input_cooperative_tensor<half,half,float>();
+    auto acc0=op.template get_destination_cooperative_tensor<decltype(lhs),decltype(lhs),float>();
+    auto acc1=op.template get_destination_cooperative_tensor<decltype(lhs),decltype(lhs),float>();
+    for(ushort i=0;i<acc0.get_capacity();i++)if(acc0.is_valid_element(i)){
+        acc0[i]=0.f;
+        if(GU)acc1[i]=0.f;
+    }
+    for(uint block=0;block<B;block++){
+        for(uint sub=0;sub<2;sub++){
+            for(uint i=lane;i<256;i+=32){
+                uint slot=slots[i/16];
+                uint ix=((GU?slot/11:slot)*B+block)*32+sub*16+i%16;
+                ((threadgroup half4*)a)[i]=slot==0xffffffffu?half4(0):half4((GU&&expert==512)?raw[ix]:x[ix]);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
+            for(uint p=0;p<P;p++){
+                #pragma clang loop unroll(full)
+                for(ushort i=0;i<64;i+=4){
+                    auto coord=rhs.get_multidimensional_index(i);
+                    uint ix=(row0+uint(coord[1]))*B+block;
+                    uint u=uint(coord[0])/4+sub*16;
+                    half4 weight;
+                    if(expert==512){
+                        weight=half4(as_type<float4>(uint4(sh[(GU?p:2)*640*640+ix*32+u])<<16));
+                    }else{
+                        device const uchar *q=plane+off[GU?p:2]+(expert*N*B+ix)*34;
+                        uint key=((uint(q[2+((u+31)&31)])<<8)|uint(q[2+u]))&32767;
+                        weight=gyro_point(lut,key)*(*((device const half*)q));
+                    }
+                    rhs[i]=weight.x;rhs[i+1]=weight.y;rhs[i+2]=weight.z;rhs[i+3]=weight.w;
+                }
+                if(!p)op.run(lhs,rhs,acc0);
+                else op.run(lhs,rhs,acc1);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+#else
     simdgroup_float8x8 acc[P][2];
     for(uint p=0;p<P;p++)for(uint t=0;t<2;t++)
         acc[p][t]=make_filled_simdgroup_matrix<float,8,8>(0.f);
@@ -273,8 +330,7 @@ inline void gyro_slab_mm(device const uchar *plane,device const float4 *x,
                 }else{
                     device const uchar *q=plane+off[GU?p:2]+(expert*N*B+ix)*34;
                     uint key=((uint(q[2+((lane+31)&31)])<<8)|uint(q[2+lane]))&32767;
-                    uint h=key*0x9e3779b1u;
-                    weight=half4(lut[h>>21],lut[(h>>10)&2047])*(*((device const half*)q));
+                    weight=gyro_point(lut,key)*(*((device const half*)q));
                 }
                 ((threadgroup half4*)w)[(p*32+r)*32+lane]=weight;
             }
@@ -292,10 +348,20 @@ inline void gyro_slab_mm(device const uchar *plane,device const float4 *x,
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+#endif
+#if GYRO_MPP
+    auto out=tensor<threadgroup float,extents<int,32,16>,tensor_inline>(c,extents<int,32,16>());
+    acc0.store(out);
+    if(GU){
+        auto up=tensor<threadgroup float,extents<int,32,16>,tensor_inline>(c+512,extents<int,32,16>());
+        acc1.store(up);
+    }
+#else
     for(uint p=0;p<P;p++)for(uint t=0;t<2;t++)
         simdgroup_store(acc[p][t],c+p*512+t*256+sg*8,32);
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for(uint i=tid;i<512;i+=128){
+    for(uint i=tid;i<512;i+=(GYRO_MPP?32:128)){
         uint slot=slots[i/32];
         if(slot!=0xffffffffu){
             float z=c[i];
@@ -310,7 +376,7 @@ kernel void NAME(device const uchar *plane [[buffer(0)]],device const float4 *x 
  constant uint *off [[buffer(5)]],device const float4 *raw [[buffer(6)]],device const ushort4 *sh [[buffer(7)]], \
  device const uint *groups [[buffer(8)]],uint3 g [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]], \
  uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]){ \
-    threadgroup half a[2048],w[GU?8192:4096];threadgroup float c[GU?1024:512]; \
+    threadgroup half a[GYRO_MPP?1024:2048],w[GYRO_MPP?1:(GU?8192:4096)];threadgroup float c[GU?1024:512]; \
     gyro_slab_mm<GU>(plane,x,ids,lut,y,off,raw,sh,groups,g,tid,sg,lane,a,w,c); \
 }
 GYRO_SLAB_KERNEL(gyro_batch_gu,true)

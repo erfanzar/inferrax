@@ -1127,14 +1127,18 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
         bool stage_prof = (getenv("EMLX_PREFILL_STAGE_PROF") != NULL);
         static int prof_delta_cnt = 0;
         bool do_sp = false;
-        if (stage_prof && P >= 3000) {
+        if (stage_prof && desc->gyro) {
+            // Gyro slabs are capped at 2048. Sample the first slab across all
+            // layers so that recurrent and sparse layers can be summed directly.
+            do_sp = (P >= 1024 && desc->shape.pos == 0);
+        } else if (stage_prof && P >= 3000) {
             if (desc->shape.conv && prof_delta_cnt == 0 && desc->shape.pos == 0) { do_sp = true; prof_delta_cnt = 1; }
             else if (!desc->shape.conv && desc->qsa.block_topk > 0) {
                 static uint32_t last_gqa_pos = 0xffffffffu;
                 if (desc->shape.pos != last_gqa_pos) { do_sp = true; last_gqa_pos = desc->shape.pos; }
             }
         }
-        double sp_ms[8] = {0};
+        double sp_ms[9] = {0};
         #define SP_MARK(slot) do { \
             if (do_sp) { \
                 [enc endEncoding]; \
@@ -1845,12 +1849,13 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                 }
             }
             if(desc->gyro){
+                SP_MARK(7); // hc1 and router only
                 if(!gyro_slab(linear,enc,desc,a,m,off)){
                     PREFILL_PRE_MOE_CLEANUP();
                     report(error,capacity,@"Gyro prefill scratch too small");
                     return false;
                 }
-                SP_MARK(7);
+                SP_MARK(8); // grouped Gyro MoE and combine
                 continue;
             }
             struct { uint32_t width, hidden, experts, k, normalize, flags; } rs = {
@@ -1870,6 +1875,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
         }
         #undef SP_MARK
         if (do_sp) {
+            if (desc->gyro) fprintf(stderr, "GYRO_MOE layer=%zu ms=%.3f\n",desc->gyro_layer,sp_ms[8]);
             if (desc->shape.conv) {
                 fprintf(stderr, "STAGE_PROF DELTA P=%zu pos=%u: hc0=%.2f qkvzba=%.2f conv_prep=%.2f wy_prep=%.2f recur=%.2f gate=%.2f oproj=%.2f hc1_rtr=%.2f\n",
                         P, desc->shape.pos, sp_ms[0], sp_ms[1], sp_ms[2], sp_ms[3], sp_ms[4], sp_ms[5], sp_ms[6], sp_ms[7]);

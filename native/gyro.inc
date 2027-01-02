@@ -3,6 +3,7 @@
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> gu,rotate,down,sel,inp,rgu,rdn,rrot,pair,pgu,pdn,reset,group,bgu,bdn;
+    BOOL mpp;
     id<MTLBuffer> scratch;
     id<MTLBuffer> lut, signs, layers[48], shared[48];
     uint32_t offsets[48][3];
@@ -17,7 +18,23 @@ void *gyro_create(const char *src,size_t len,const void *lut,const void *signs) 
         o->queue=[o->device newCommandQueue];
         NSError *err=nil;
         NSString *source=[[NSString alloc] initWithBytes:src length:len encoding:NSUTF8StringEncoding];
-        id<MTLLibrary> lib=[o->device newLibraryWithSource:source options:nil error:&err];
+        MTLCompileOptions *opts=nil;
+        if(getenv("IR_GYRO_MPP") && getenv("IR_GYRO_SLAB")){
+            if(@available(macOS 26.0,*)){
+                if([o->device supportsFamily:MTLGPUFamilyApple10]){
+                    opts=[MTLCompileOptions new];
+                    opts.languageVersion=MTLLanguageVersion4_0;
+                    opts.preprocessorMacros=@{@"GYRO_MPP": @1};
+                    o->mpp=YES;
+                }
+            }
+        }
+        id<MTLLibrary> lib=[o->device newLibraryWithSource:source options:opts error:&err];
+        if(o->mpp && !lib){
+            NSLog(@"Gyro MPP failed, using simdgroup fallback: %@",err);
+            o->mpp=NO;
+            lib=[o->device newLibraryWithSource:source options:nil error:&err];
+        }
         if(!lib){ NSLog(@"Gyro: %@",err);return NULL; }
         o->gu=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_gu"] error:&err];
         o->rotate=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_rotate"] error:&err];
@@ -38,6 +55,7 @@ void *gyro_create(const char *src,size_t len,const void *lut,const void *signs) 
             o->group=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_group"] error:&err];
             o->bgu=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_batch_gu"] error:&err];
             o->bdn=[o->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gyro_batch_dn"] error:&err];
+            if(o->mpp)NSLog(@"Gyro: MPP register tiles enabled");
             if(!o->reset||!o->group||!o->bgu||!o->bdn)return NULL;
         }
         o->lut=[o->device newBufferWithBytes:lut length:8192 options:0];

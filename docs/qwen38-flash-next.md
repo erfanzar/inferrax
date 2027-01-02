@@ -50,3 +50,36 @@ IR_GYRO_SLAB=1 target/release/inferrax serve --model "$MODEL" --offline --cc 1 \
 - IR_GYRO_SLAB enables grouped prefill with 16-row expert matrix tiles. IR_GYRO_LEGACY selects the initial synchronous route for debugging. IR_GYRO_FAST selects experimental paired unpacking. Unset these variables to disable them.
 - IR_GYRO_K8V4=1 with --kv-cache int8 selects signed packed V4 and K8 for Gyro attention with head dimension 256. Each head has separate half scales for K and V. Keep caches isolated across formats. This experimental mode is internal and the CLI still reports int8.
 - The 262144 limit was tested with 16166 actual input tokens in K8V4 mode. Full-length quality, logit parity, prefix and disk cache reuse, concurrency, tools and vision remain unverified. Keep this build isolated from production.
+
+## Expert matrix tiles on M5
+
+Set both IR_GYRO_SLAB=1 and IR_GYRO_MPP=1 for the optional Metal 4 register path.
+The M5 kernel uses one SIMD group for a 16-by-32 tile and gathers 64 features
+at a time. It decodes TQ2_T into a cooperative right operand and accumulates
+in FP32. Short verification windows still use the existing dot kernels.
+Check for "Gyro: MPP register tiles enabled" in the log. Unset IR_GYRO_MPP
+to keep the simdgroup matrix implementation.
+
+Validate on the target device using a local imported codebook. This checks
+scrambled routes, partial groups, shared weights and excess dispatches.
+
+```sh
+clang -O2 -fobjc-arc -framework Foundation -framework Metal tools/gyro_tiles.m -o /tmp/tiles
+/tmp/tiles "$MODEL/codebook.bin"
+```
+
+EMLX_PREFILL_STAGE_PROF=1 samples the first Gyro slab of 1024 or more tokens.
+It splits command buffers and waits at boundaries, so collect throughput
+with profiling disabled. The GYRO_MOE line includes expert selection, rotation,
+shared and routed computation and the final combination. The hc1_rtr field
+includes the second mixer and both router projections. QKV preparation and
+prefix work can be charged to the first interval after a command split.
+
+Two further flags are independent of the expert kernel. IR_GYRO_HC320=1
+allows the 10240-by-320 row-INT8 mixer to use the dynamic-K W8A16 path
+for batches of at least 64 half inputs, without relaxing INT8 activation
+alignment for other kernels. IR_GYRO_ROUTER=1 keeps the 512-by-2560
+router at checkpoint precision and packs it for the batched dense path.
+The latter can change rounding at routing boundaries. Leave the flags
+unset for the original dispatch policy. They are experimental and the
+stage profiler should be off for latency measurements.
