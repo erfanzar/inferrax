@@ -26,6 +26,16 @@ fn q8_prefill_budget(c: &Checkpoint, n: usize) -> Option<usize> {
     usize::try_from(c.text()["indexer_budget"].as_u64()?).ok()
 }
 
+// Each image forces narrow submissions. Keep the ordinary batch planner
+// unless at least two text tokens per image token can amortize them.
+// Count only the part of each image in this uncached chunk.
+fn q8_text_heavy(mm: &PromptMultimodal, start: usize, end: usize) -> bool {
+    mm.spans.iter().try_fold((end - start) / 3, |remaining, image| {
+        let overlap = image.end().min(end).saturating_sub(image.start.max(start));
+        remaining.checked_sub(overlap)
+    }).is_some()
+}
+
 // Pair complete eight-row text tiles. After a prefix hit the starting
 // position need not be aligned. Preserve the original short tile wherever
 // pairing would cross a dense-kernel or sparse-attention boundary.
@@ -1707,8 +1717,10 @@ impl Decoder<'_> {
         }).collect();
         // Pack consecutive spans, never padding a short row or materializing
         // residuals for an entire prompt. Keep caller-owned token slices intact.
-        let q8_budget = match rows {
-            [(_, tokens)] => q8_prefill_budget(checkpoint, tokens.len()),
+        let q8_budget = match (&*rows, results.as_slice()) {
+            ([(decoder, tokens)], [Ok((end, ..))]) => q8_prefill_budget(checkpoint, tokens.len()).filter(|_| {
+                decoder.multimodal.as_deref().is_none_or(|mm| q8_text_heavy(mm, *end - tokens.len(), *end))
+            }),
             _ => None,
         };
         let mut pending: Vec<_> = rows.iter().map(|(_, tokens)| *tokens).collect();
@@ -1792,7 +1804,7 @@ impl Decoder<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::q8_prefill_tile;
+    use super::{q8_prefill_tile, q8_text_heavy};
     use crate::vision::{ImageSpan, PromptMultimodal};
 
     #[test]
@@ -1816,8 +1828,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn q8_wide_text_resumes_after_images_and_shifted_prefix_hits() {
+    fn two_images() -> PromptMultimodal {
         let mut mm = PromptMultimodal::default();
         for start in [29, 83] {
             mm.spans.push(ImageSpan {
@@ -1825,6 +1836,24 @@ mod tests {
                 hash: 0, embeds: vec![0.; 24].into(),
             });
         }
+        mm
+    }
+
+    #[test]
+    fn q8_counts_only_the_uncached_part_of_each_image() {
+        let mm = two_images();
+        for start in 0..=112 {
+            for n in [64, 71, 72, 73, 100, 143, 144, 145] {
+                let images = (start..start + n)
+                    .filter(|p| (29..53).contains(p) || (83..107).contains(p)).count();
+                assert_eq!(q8_text_heavy(&mm, start, start + n), n - images >= 2 * images);
+            }
+        }
+    }
+
+    #[test]
+    fn q8_wide_text_resumes_after_images_and_shifted_prefix_hits() {
+        let mm = two_images();
         for pos in 0..128 {
             let overlaps = (pos..pos + 16).any(|p| (29..53).contains(&p) || (83..107).contains(&p));
             assert_eq!(q8_prefill_tile(pos, 64, 2048, Some(&mm)), if overlaps { 8 } else { 16 });
