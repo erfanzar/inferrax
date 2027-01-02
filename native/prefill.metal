@@ -2984,7 +2984,7 @@ kernel void prefill_gqa_qsa_sparse_nax(constant AttentionShape &s [[buffer(0)]],
     uint t = group.x;
     uint kv_h_idx = group.y;
     uint G = s.heads / s.nk;
-    if (t >= p.span || kv_h_idx >= s.nk || G > 8u) return;
+    if (t >= p.span || kv_h_idx >= s.nk || G > 16u) return;
 
     constexpr int BM = 16, BK = 64, BD = 64, NSG = 4;
     threadgroup half tg_q[BM * 256];       // 8 KB: rows 0..G-1 = Q heads for kv_h_idx

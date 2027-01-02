@@ -1128,9 +1128,10 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
         static int prof_delta_cnt = 0;
         bool do_sp = false;
         if (stage_prof && desc->gyro) {
-            // Gyro slabs are capped at 2048. Sample the first slab across all
-            // layers so that recurrent and sparse layers can be summed directly.
-            do_sp = (P >= 1024 && desc->shape.pos == 0);
+            // Sample a single slab across all layers. Later positions exercise sparse QSA.
+            const char *sample_pos = getenv("IR_GYRO_PROFILE_POS");
+            size_t pos = sample_pos ? strtoull(sample_pos, NULL, 10) : 0;
+            do_sp = (P >= 1024 && desc->shape.pos == pos);
         } else if (stage_prof && P >= 3000) {
             if (desc->shape.conv && prof_delta_cnt == 0 && desc->shape.pos == 0) { do_sp = true; prof_delta_cnt = 1; }
             else if (!desc->shape.conv && desc->qsa.block_topk > 0) {
@@ -1586,8 +1587,12 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                     size_t qk_h_row_bytes = qk_row_bytes / 2u;
                     size_t q_row_bytes = (size_t)2u * s.heads * s.dk * sizeof(float);
                     size_t out_row_bytes = (size_t)s.heads * s.dk * sizeof(float);
+                    // Gyro-M has 24 query heads and two KV heads. Only the 16-row
+                    // NAX path can handle 12 heads, never route it to the 8-row fallback.
+                    bool gyro12 = desc->gyro && ratio == 12u && qsa_nax_allowed &&
+                                  a->pso_gqa_qsa_sparse_nax != nil && getenv("IR_GYRO_QSA12");
                     bool use_kv_shared = ((s.gate == 2u || s.gate >= 3u) && s.dk == 256u && qsa.compress_ratio == 4u &&
-                                          s.nk > 0u && (s.heads % s.nk) == 0u && (s.heads / s.nk) <= 8u &&
+                                          s.nk > 0u && (s.heads % s.nk) == 0u && ((s.heads / s.nk) <= 8u || gyro12) &&
                                           a->pso_gqa_qsa_sparse_kv != nil);
                     AttentionShape s_qsa = s;
                     id<MTLBuffer> qsa_kv_buf = mem;
@@ -1693,6 +1698,8 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                             [enc dispatchThreadgroups:MTLSizeMake(num_g, s.nk, 1)
                                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                         } else if (qsa_nax_allowed && use_kv_shared && a->pso_gqa_qsa_sparse_nax != nil) {
+                            if (gyro12 && desc->gyro_layer == 3 && off == 0 && sub == 0)
+                                fprintf(stderr,"Gyro QSA12 active pos=%u rows=%u\n",s.pos,sub_m);
                             [enc setComputePipelineState:a->pso_gqa_qsa_sparse_nax];
                             [enc setBytes:&s_qsa length:sizeof(s_qsa) atIndex:0];
                             [enc setBytes:&qsa length:sizeof(qsa) atIndex:1];

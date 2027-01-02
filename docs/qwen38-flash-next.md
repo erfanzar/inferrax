@@ -105,3 +105,32 @@ The test uses the imported codebook and synthetic activations and
 weights. It checks equality before the final mixing step. The model
 test should separately exercise greedy generation and compare content
 hashes for a fixed draft format and lookahead.
+
+## Gyro-M sparse prefill with twelve queries per KV head
+
+Set `IR_GYRO_QSA12=1` and `IR_GYRO_SLAB=1` to opt into the existing
+16-row Metal tensor attention kernel for 24 Q heads and 2 KV heads.
+The earlier dispatch guard allowed at most 8 Q heads per KV head.
+Queries for all 12 heads fit in a tile with 4 padded rows. The host checks
+the 256-wide head shape, compression ratio 4, packed or half KV and
+pipeline availability. K8V4 and K8V8 prefill both use the transient
+half-precision view of KV. This does not change the persistent format.
+The 8-head union and non-NAX fallback paths keep their original limits.
+Unsetting IR_GYRO_QSA12 restores the previous dispatch. EMLX_QSA_NAX=0
+also disables this path.
+
+Look for "Gyro QSA12 active" in the server log. Sparse selection starts
+when more than 512 complete groups of four tokens are available.
+For per-stage timing, use EMLX_PREFILL_STAGE_PROF=1 and set
+IR_GYRO_PROFILE_POS to the starting token of a complete slab (e.g. 12288).
+Use separate runs without instrumentation for end-to-end measurements.
+
+The standalone check builds the production attention shader directly and
+compares all 24 heads with a CPU double-precision oracle. It exercises the
+selection boundary, 0 to 3 trailing tokens, noncontiguous selected blocks and
+the two KV heads. It does not test the indexer or checkpoint loading.
+
+```sh
+clang -Wall -O2 -fobjc-arc -framework Foundation -framework Metal tools/gyro_qsa.m -o /tmp/gyro_qsa
+/tmp/gyro_qsa
+```
