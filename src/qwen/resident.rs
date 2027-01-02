@@ -29,7 +29,7 @@ impl Block {
 
     pub(super) fn new(c: &Checkpoint, layer: &str, attention: &Attention) -> Result<Option<Self>, String> {
         let cfg = c.text();
-        if cfg["model_type"] != "qwen4_moe_text" || !cfg["indexer_budget"].as_u64().is_some_and(|n| n <= 2048) {
+        if !matches!(cfg["model_type"].as_str(), Some("qwen4_moe_text" | "qwen38_flash_next_text")) || !cfg["indexer_budget"].as_u64().is_some_and(|n| n <= 2048) {
             return Ok(None);
         }
         let mut weights = Vec::new();

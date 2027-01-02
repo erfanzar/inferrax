@@ -210,7 +210,7 @@ impl Qwen4 {
             }
         }
         let cfg = c.text();
-        if cfg["model_type"] != "qwen4_moe_text" || dim(cfg, "hc_count")? != STREAMS {
+        if !matches!(cfg["model_type"].as_str(), Some("qwen4_moe_text" | "qwen38_flash_next_text")) || dim(cfg, "hc_count")? != STREAMS {
             return Err("expected a four-stream qwen4_moe_text checkpoint".into());
         }
         let limit = dense_limit(cfg)?;
@@ -1664,7 +1664,7 @@ impl Ple {
             format!("{base}.ple_embedding.ngram_embedding")
         };
         let parts = dim(cfg, "split_ngram_parts")?;
-        let shape = c.shape(&format!("{table}.0.weight"))?;
+        let shape: &[usize] = if c.gyro.is_some() { &[320001536, 160] } else { c.shape(&format!("{table}.0.weight"))? };
         if shape.len() != 2 || shape[0] == 0 || shape[0].checked_mul(parts).is_none_or(|rows| rows < ngrams.total_rows()) {
             return Err(format!("invalid {table} dimensions"));
         }

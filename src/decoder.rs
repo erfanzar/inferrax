@@ -158,7 +158,7 @@ impl Checkpoint {
             "qwen3_5_text" | "qwen3_5_moe_text" | "qwen3_5" | "qwen3_5_moe" | "qwen3_next" => {
                 State::Qwen35(Qwen35::new(self)?)
             }
-            "qwen4_moe_text" => State::Qwen4(Qwen4::new(self)?),
+            "qwen4_moe_text" | "qwen38_flash_next_text" => State::Qwen4(Qwen4::new(self)?),
             "mistral_large5" => State::Mistral5(Mistral5::new(self)?),
             "inkling2" | "inkling2_text" | "inkling2_loop" | "inkling2_loop_text" => {
                 State::Inkling2(Inkling2::new(self)?)

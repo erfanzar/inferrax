@@ -97,6 +97,7 @@ impl KvCacheMode {
 
 /// The files in a checkpoint directory must remain unchanged while it is open.
 pub struct Checkpoint {
+    pub(crate) gyro: Option<crate::gyro::Gyro>,
     dir: PathBuf,
     pub(crate) config: Value,
     eos: Vec<u32>,
@@ -598,7 +599,7 @@ impl Checkpoint {
             .is_some_and(Value::is_object)
             .then(|| crate::dspark::resolve_mtp_file(dir))
             .flatten();
-        Ok(Self { dir: dir.to_path_buf(), config, eos, entries, entry_index, entry_names, aux_buffers: RefCell::new(HashMap::new()),
+        Ok(Self { gyro: crate::gyro::Gyro::open(dir, &config)?, dir: dir.to_path_buf(), config, eos, entries, entry_index, entry_names, aux_buffers: RefCell::new(HashMap::new()),
             qwen4_template: RefCell::new(None),
             mtp_path: auto_mtp,
             dspark_format: QuantFormat::MxFp8,
@@ -681,6 +682,7 @@ impl Checkpoint {
             .flatten();
         Ok(Self {
             dir,
+            gyro: None,
             config,
             eos,
             entries,
@@ -2105,6 +2107,9 @@ impl Checkpoint {
     }
 
     pub(crate) fn row_into(&self, base: &str, row: usize, dst: &mut Vec<f32>) -> Result<usize, String> {
+        if base.ends_with(".ple_embedding.ngram_embedding.0") {
+            if let Some(g) = &self.gyro { return g.row(row, dst); }
+        }
         let (_, m) = self.matrix(base, None)?;
         self.row_matrix_into(m, base, row, dst)
     }

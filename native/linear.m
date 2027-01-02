@@ -2345,3 +2345,4 @@ void emlx_memory_stats(void *handle, uint64_t *phys_cur, uint64_t *phys_peak,
 #include "qwen35.inc"
 #include "ops.inc"
 #include "deepseek.inc"
+#include "gyro.inc"

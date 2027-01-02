@@ -571,6 +571,16 @@ impl Mlp {
         -> Result<Vec<Vec<f32>>, String>
     {
         let base = &self.inner.base;
+        if let Some(g) = &c.gyro {
+            let layer = base.split(".layers.").nth(1).and_then(|s| s.split('.').next())
+                .and_then(|s| s.parse().ok()).ok_or("invalid Gyro layer name")?;
+            let mut output = swiglu(c, &[block(&format!("{base}.shared_expert"), None, inputs.to_vec())])?;
+            for (row, scale) in output.iter_mut().zip(scales) {
+                for v in row { *v *= scale; }
+            }
+            g.apply(layer, inputs, &tops, &mut output)?;
+            return Ok(output);
+        }
         let Routed { stacked, .. } = self.inner.routed.as_ref().ok_or("expected routed MLP")?;
         let mut output = Vec::with_capacity(inputs.len());
         let mut cursors = vec![0; inputs.len()];

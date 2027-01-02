@@ -354,7 +354,9 @@ pub fn recommended_cache_budgets(model: &Checkpoint) -> (usize, usize) {
     let host_bytes = total_memory_bytes();
     let host_gib = host_bytes >> 30;
     let low_ram = host_gib > 0 && host_gib < 40;
-    let shared_bytes = if matches!(model_type, "muse_glimmer" | "muse_glimmer_text") {
+    let shared_bytes = if model.gyro.is_some() {
+        12288 << 20
+    } else if matches!(model_type, "muse_glimmer" | "muse_glimmer_text") {
         // Dense transformer: size shared cache from actual non-vision, non-embedding weight bytes
         // (+16% for BF16 g64 scale/bias expansion & alignment) bounded to <= 78% of host RAM (`0 B` swap).
         let mut raw_bytes: u64 = 0;
@@ -760,7 +762,7 @@ impl ChatTokenizer {
             && ink_content_text.is_some()
         {
             TemplateKind::Inkling2
-        } else if model_type.starts_with("qwen4")
+        } else if (model_type.starts_with("qwen4") || model_type.starts_with("qwen38_flash_next"))
             && im_start.is_some()
             && im_end.is_some()
             && think_open.is_some()
@@ -793,7 +795,7 @@ impl ChatTokenizer {
         Ok(Self {
             tokenizer,
             kind,
-            order_qwen4_tools: kind == TemplateKind::Qwen4 && model_type.starts_with("qwen4"),
+            order_qwen4_tools: kind == TemplateKind::Qwen4 && (model_type.starts_with("qwen4") || model_type.starts_with("qwen38_flash_next")),
             eos_ids,
             im_start,
             im_end,

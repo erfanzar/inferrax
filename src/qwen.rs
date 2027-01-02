@@ -667,7 +667,7 @@ impl FullConfig {
             let kind = value.as_str().ok_or("invalid RoPE type")?;
             if kind != "default" && kind != "mrope" { return Err(format!("unsupported RoPE type: {kind}")); }
         }
-        let qsa = if cfg["model_type"] == "qwen4_moe_text"
+        let qsa = if matches!(cfg["model_type"].as_str(), Some("qwen4_moe_text" | "qwen38_flash_next_text"))
             && !cfg["indexer_budget"].is_null()
             && !cfg["indexer_compress_ratio"].is_null()
         {
