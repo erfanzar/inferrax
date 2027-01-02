@@ -4699,7 +4699,7 @@ kernel void gqa_qsa_sparse_split(constant AttentionShape &s [[buffer(0)]],
 
 // Multi-token union-block Split-K FP16-KV QSA sparse attention for speculative verification
 // (span = 2..=16). Processes 2 tokens per TG over deduplicated uint2 union_entries.
-template <uint N>
+template <uint N, typename Vec>
 inline void gqa_qsa_sparse_split_multi_impl(constant AttentionShape &s,
                                             constant QsaShape &qsa,
                                             constant QsaRunParams &p,
@@ -4730,7 +4730,7 @@ inline void gqa_qsa_sparse_split_multi_impl(constant AttentionShape &s,
     bool last_sp = (sp + 1u == splits);
 
     float inv_sqrt_dk = rsqrt(256.0f);
-    half4 qa[N], qb[N];
+    Vec qa[N], qb[N];
     float4 acc_a[N], acc_b[N];
     float m[N], l[N];
     #pragma clang loop unroll(full)
@@ -4738,11 +4738,11 @@ inline void gqa_qsa_sparse_split_multi_impl(constant AttentionShape &s,
         if (j < n_tok) {
             device const float *qt = q + ulong(t0 + j) * 2u * s.heads * 256u;
             device const float4 *q4 = reinterpret_cast<device const float4 *>(qt + 2u * h * 256u);
-            qa[j] = half4(q4[lane * 2u] * inv_sqrt_dk);
-            qb[j] = half4(q4[lane * 2u + 1u] * inv_sqrt_dk);
+            qa[j] = Vec(q4[lane * 2u] * inv_sqrt_dk);
+            qb[j] = Vec(q4[lane * 2u + 1u] * inv_sqrt_dk);
         } else {
-            qa[j] = half4(0.0h);
-            qb[j] = half4(0.0h);
+            qa[j] = Vec(0.0h);
+            qb[j] = Vec(0.0h);
         }
         acc_a[j] = float4(0.0f);
         acc_b[j] = float4(0.0f);
@@ -4768,17 +4768,17 @@ inline void gqa_qsa_sparse_split_multi_impl(constant AttentionShape &s,
         uint bpos = ent.x << 2;
         #pragma clang loop unroll(full)
         for (uint half_blk = 0u; half_blk < 4u; half_blk += 2u) {
-            half4 ka0, kb0, ka1, kb1;
+            Vec ka0, kb0, ka1, kb1;
             float ksc0 = 1.0f, ksc1 = 1.0f, vsc0 = 1.0f, vsc1 = 1.0f;
             if (kv_int8) {
                 ulong tb0 = ulong(bpos + half_blk + 0u) * i8_stride;
                 device const char4 *kp0 = reinterpret_cast<device const char4 *>(kvu + tb0 + i8_k_off);
                 device const half *sp0 = reinterpret_cast<device const half *>(kvu + tb0 + i8_sc_off);
-                ka0 = half4(kp0[lane * 2u]); kb0 = half4(kp0[lane * 2u + 1u]);
+                ka0 = Vec(kp0[lane * 2u]); kb0 = Vec(kp0[lane * 2u + 1u]);
                 ksc0 = float(sp0[kv_h]); vsc0 = float(sp0[s.nk + kv_h]);
             } else {
                 uint4 uk0 = kvu4[ulong(bpos + half_blk + 0u) * kv_stride_u4 + k_base_u4 + lane];
-                ka0 = as_type<half4>(uk0.xy); kb0 = as_type<half4>(uk0.zw);
+                ka0 = Vec(as_type<half4>(uk0.xy)); kb0 = Vec(as_type<half4>(uk0.zw));
             }
             float s0[N];
             #pragma clang loop unroll(full)
@@ -4789,11 +4789,11 @@ inline void gqa_qsa_sparse_split_multi_impl(constant AttentionShape &s,
                 ulong tb1 = ulong(bpos + half_blk + 1u) * i8_stride;
                 device const char4 *kp1 = reinterpret_cast<device const char4 *>(kvu + tb1 + i8_k_off);
                 device const half *sp1 = reinterpret_cast<device const half *>(kvu + tb1 + i8_sc_off);
-                ka1 = half4(kp1[lane * 2u]); kb1 = half4(kp1[lane * 2u + 1u]);
+                ka1 = Vec(kp1[lane * 2u]); kb1 = Vec(kp1[lane * 2u + 1u]);
                 ksc1 = float(sp1[kv_h]); vsc1 = float(sp1[s.nk + kv_h]);
             } else {
                 uint4 uk1 = kvu4[ulong(bpos + half_blk + 1u) * kv_stride_u4 + k_base_u4 + lane];
-                ka1 = as_type<half4>(uk1.xy); kb1 = as_type<half4>(uk1.zw);
+                ka1 = Vec(as_type<half4>(uk1.xy)); kb1 = Vec(as_type<half4>(uk1.zw));
             }
             float p0[N], p1[N], al[N];
             #pragma clang loop unroll(full)
@@ -4860,12 +4860,12 @@ inline void gqa_qsa_sparse_split_multi_impl(constant AttentionShape &s,
                     device const char4 *kp = reinterpret_cast<device const char4 *>(kvu + tb + i8_k_off);
                     device const char4 *vp = reinterpret_cast<device const char4 *>(kvu + tb + i8_v_off);
                     device const half *sp_ptr = reinterpret_cast<device const half *>(kvu + tb + i8_sc_off);
-                    sc = simd_sum(float(dot(qa[j], half4(kp[lane * 2u])) + dot(qb[j], half4(kp[lane * 2u + 1u])))) * float(sp_ptr[kv_h]);
+                    sc = simd_sum(float(dot(qa[j], Vec(kp[lane * 2u])) + dot(qb[j], Vec(kp[lane * 2u + 1u])))) * float(sp_ptr[kv_h]);
                     vsc = float(sp_ptr[s.nk + kv_h]);
                     va = float4(gqa_v4(vp,lane * 2u,s.gate)); vb = float4(gqa_v4(vp,lane * 2u + 1u,s.gate));
                 } else {
                     uint4 uk = kvu4[ulong(tpos) * kv_stride_u4 + k_base_u4 + lane];
-                    sc = simd_sum(float(dot(qa[j], as_type<half4>(uk.xy)) + dot(qb[j], as_type<half4>(uk.zw))));
+                    sc = simd_sum(float(dot(qa[j], Vec(as_type<half4>(uk.xy))) + dot(qb[j], Vec(as_type<half4>(uk.zw)))));
                     uint4 uv = kvu4[ulong(tpos) * kv_stride_u4 + v_base_u4 + lane];
                     va = float4(as_type<half4>(uv.xy)); vb = float4(as_type<half4>(uv.zw));
                 }
@@ -4908,7 +4908,12 @@ kernel void gqa_qsa_sparse_split_multi(constant AttentionShape &s [[buffer(0)]],
                                        uint3 group [[threadgroup_position_in_grid]],
                                        uint lane [[thread_index_in_simdgroup]],
                                        uint sg [[simdgroup_index_in_threadgroup]]) {
-    gqa_qsa_sparse_split_multi_impl<2>(s, qsa, p, kv, q, union_entries, partials, stop, union_count, tree, group, lane, sg);
+    // Gyro K8V4 verification can keep queries and K dot products in float.
+    if (p.pad2 && s.gate == 4u && s.heads == 24u && s.nk == 2u) {
+        gqa_qsa_sparse_split_multi_impl<2, float4>(s, qsa, p, kv, q, union_entries, partials, stop, union_count, tree, group, lane, sg);
+    } else {
+        gqa_qsa_sparse_split_multi_impl<2, half4>(s, qsa, p, kv, q, union_entries, partials, stop, union_count, tree, group, lane, sg);
+    }
 }
 
 // Shared-SRAM 8-Q-head x 4-token union-block Split-K FP16-KV QSA sparse attention (G == 8, dk == 256):

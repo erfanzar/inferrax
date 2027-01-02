@@ -240,6 +240,10 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
         TreeMeta tree_val;
         memset(&tree_val, 0, sizeof(tree_val));
         bool is_tree = (tree && tree->enabled != 0u);
+        const char *split12_env = getenv("IR_GYRO_SPLIT12");
+        bool split12 = split12_env && strcmp(split12_env, "1") == 0;
+        const char *qk_env = split12 ? getenv("IR_GYRO_SPLIT12_FP32") : NULL;
+        bool split12_fp32 = qk_env && strcmp(qk_env, "1") == 0;
         if (is_tree) tree_val = *tree;
         int prof_mode = emlx_profile_mode();
         double wall_t0 = prof_mode ? CFAbsoluteTimeGetCurrent() : 0.0;
@@ -393,9 +397,17 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                 if (qsa_union_base + union_extra > max_qsa_sel_bytes) max_qsa_sel_bytes = qsa_union_base + union_extra;
             }
             uint32_t gqa_splits = 16u;
+            // A 12:1 tree must have the union path: the single-query split
+            // has no ancestor mask. Otherwise keep the original tree kernel.
+            bool gyro_split = split12 && use_qsa_sparse &&
+                s.gate == 4u && s.heads == 24u && s.nk == 2u && s.dv == 256u &&
+                sequences == 1 && item->qsa.block_topk == 512 &&
+                (!is_tree || (span >= 2 && span <= 16 &&
+                 linear->pipelines[QsaUnionVerifyBlocks].maxTotalThreadsPerThreadgroup >= 256 &&
+                 linear->pipelines[GqaQsaSparseSplitMulti].maxTotalThreadsPerThreadgroup >= 12u*SimdWidth));
             bool qsa_split_ok = use_qsa_sparse && (s.gate == 2u || s.gate >= 3u) && s.dk == 256u &&
                 item->qsa.compress_ratio == 4u && s.nk > 0u && (s.heads % s.nk) == 0u &&
-                (s.heads / s.nk) <= 8u &&
+                ((s.heads / s.nk) <= 8u || gyro_split) &&
                 linear->pipelines[GqaQsaSparseSplit].maxTotalThreadsPerThreadgroup >= (s.heads / s.nk) * SimdWidth &&
                 linear->pipelines[GqaFlashReduce].maxTotalThreadsPerThreadgroup >= 256;
             if (fused_gqa_split || qsa_split_ok) {
@@ -978,6 +990,10 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
             // Stage 3: GqaQsaSparseSplitSram / Multi (union-block KV-shared for verify/tree span=2..16)
             if (fused_gqa_split) {
                 uint32_t g_ratio = s.heads / s.nk;
+                if (g_ratio == 12u) {
+                    static dispatch_once_t logged;
+                    dispatch_once(&logged, ^{ fprintf(stderr, "Gyro sparse split12 active\n"); });
+                }
                 bool use_qsa_union = span >= 2 && span <= 16 && qsa.block_topk <= 512 &&
                     linear->pipelines[QsaUnionVerifyBlocks].maxTotalThreadsPerThreadgroup >= 256 &&
                     linear->pipelines[GqaQsaSparseSplitMulti].maxTotalThreadsPerThreadgroup >= (size_t)g_ratio * SimdWidth;
@@ -1028,7 +1044,7 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                         rs.pos = item->seq_pos[r];
                         rs.rope_delta = item->seq_rope_delta[r];
                         uint32_t r_max_blk = is_tree ? (rs.pos / qsa.compress_ratio) : ((rs.pos + (uint32_t)span) / qsa.compress_ratio);
-                        QsaRunParams qp = {rs.pos, (uint32_t)span, qsa_score_stride, r_max_blk, (uint32_t)t, gqa_splits, tree_flag, 0u};
+                        QsaRunParams qp = {rs.pos, (uint32_t)span, qsa_score_stride, r_max_blk, (uint32_t)t, gqa_splits, tree_flag, (g_ratio == 12u && split12_fp32) ? 1u : 0u};
                         size_t part_off = scores + t * (size_t)s.heads * gqa_splits * (size_t)(s.dk + 4u) * sizeof(float);
                         [encoder setBytes:&rs length:sizeof(rs) atIndex:0];
                         [encoder setBytes:&qp length:sizeof(qp) atIndex:2];

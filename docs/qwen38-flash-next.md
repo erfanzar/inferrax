@@ -134,3 +134,32 @@ the two KV heads. It does not test the indexer or checkpoint loading.
 clang -Wall -O2 -fobjc-arc -framework Foundation -framework Metal tools/gyro_qsa.m -o /tmp/gyro_qsa
 /tmp/gyro_qsa
 ```
+
+### Experimental sparse verification for K8V4
+
+Set IR_GYRO_SPLIT12=1 with IR_GYRO_K8V4=1 to try grouped Split-K
+on single-sequence Gyro-M sparse attention (24 query heads, two KV
+heads, dimension 256, 512 selected blocks). This is independent of the
+IR_GYRO_QSA12 prefill option. Look for "Gyro sparse split12 active".
+The tree path requires the union mask kernel and a 384-thread group.
+Unsupported shapes, masks or scratch budgets use the original dispatch.
+Remove IR_GYRO_SPLIT12 to revert. Leave both options off for the default.
+
+IR_GYRO_SPLIT12_FP32=1 keeps Q and the QK dot products in float
+during multi-token split verification. Storage remains K8V4. It does
+not change the single-query fallback. Floating-point reduction order
+can change greedy choices. Compare completed tasks and fixed-output
+throughput separately. To check synthetic attention with an independent
+double-precision reference, run these from the source directory.
+
+```sh
+clang -O2 -fobjc-arc -framework Foundation -framework Metal tools/gyro_split.m -o /tmp/gyro_split
+/tmp/gyro_split
+TEST_FP32_QK=1 /tmp/gyro_split
+```
+
+The fixture feeds the production multi-token and final reduction kernels
+a known union of 519 blocks. Each of seven tree nodes selects 512 blocks
+and its own ancestors. It covers both 16 and 32 splits, non-aligned
+prefix tails and a partially occupied token pair. It does not validate
+the upstream block selection kernel or whole-model accuracy.
